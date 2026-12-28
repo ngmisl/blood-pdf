@@ -1,5 +1,11 @@
 # blood-pdf
 
+[![CI](https://github.com/ngmisl/blood-pdf/actions/workflows/ci.yml/badge.svg)](https://github.com/ngmisl/blood-pdf/actions/workflows/ci.yml)
+[![Blood: latest](https://img.shields.io/github/v/tag/anomalyco/blood?filter=v*&sort=semver&label=latest%20Blood&color=7a1f2b)](https://github.com/anomalyco/blood/releases)
+[![Network: none](https://img.shields.io/badge/network-none-2a9d8f)](package.blood)
+[![Licence: MITNC-1.0](https://img.shields.io/badge/licence-MITNC--1.0-blue)](LICENSE)
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 Reads PDF files for language models, written in [Blood](https://github.com/anomalyco/blood).
 
 A long PDF costs a model a fortune to read, and most of it is not what was asked for. `blood_pdf`
