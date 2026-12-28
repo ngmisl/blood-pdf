@@ -1,0 +1,114 @@
+/// From glyph names and odd code points to plain letters.
+namespace blood_pdf
+
+/// Finds the line that starts with `key` and a blank, in a table sorted by key.
+/// The rest of the line is code points in hex.
+priv fn look_up(table: [u8], key: [u8]) -> Option<str> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        while mid > lo && table[mid - 1] != '\n' { mid -= 1 }
+        let end = std.bytes.find_byte(table, mid, table.len(), '\n')
+        let gap = std.bytes.find_byte(table, mid, end, ' ')
+        match order(table[mid..gap], key) {
+            .Equal => {
+                let out = std.bytes.Bytes.new()
+                let v: u32 = 0
+                let any = false
+                for i in gap + 1..end + 1 {
+                    if i < end && table[i] != ' ' { v = v * 16 + hex_value(table[i]); any = true }
+                    else if any { let _ = out.push_scalar(v); v = 0; any = false }
+                }
+                return .Some(std.text.from_utf8_lossy(out.view_of()))
+            },
+            .Less => lo = end + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+priv fn order(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The text a glyph name stands for: `eacute`, `f_i`, `uni00E9`, `a.sc`. Empty when unknown.
+priv fn glyph_text(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let end = std.bytes.find_byte(raw, 0, raw.len(), '.')
+    if end == 0 { return "" }
+    let base = raw.view_of()[..end]
+    // Named, but without a letter: a piece of a tall bracket. It says nothing, like a blank.
+    if look_up(GLYPH_NAMES, base) is .Some(t) { return if t.is_empty() { " " } else { t } }
+    if std.bytes.find_byte(base, 0, end, '_') < end {
+        let out = ""
+        for part in std.text.from_utf8_lossy(base).split("_") {
+            if part.is_empty() || part.contains("_") { continue }
+            let t = glyph_text(part)
+            if t.is_empty() { return "" }
+            out.push(t)
+        }
+        return out
+    }
+    let out = std.bytes.Bytes.new()
+    if end >= 7 && std.bytes.eq(base[..3], "uni") && (end - 3) % 4 == 0 && all_hex(base[3..]) {
+        let i: u64 = 3
+        while i < end { push_letter(mut out, code_from_hex(base[i..i + 4])); i += 4 }
+    } else if end >= 5 && end <= 7 && base[0] == 'u' && all_hex(base[1..]) { push_letter(mut out, code_from_hex(base[1..])) }
+    if !out.is_empty() { return std.text.from_utf8_lossy(out.view_of()) }
+    // TeX names its big signs by size: `summationdisplay`, `parenleftbigg`.
+    for tail in ["display", "text", "bigg", "Bigg", "big", "Big"] {
+        if name.ends_with(tail) && end == raw.len() && end > tail.len() {
+            if look_up(GLYPH_NAMES, base[..end - tail.len()]) is .Some(t) { return t }
+        }
+    }
+    ""
+}
+
+/// Older TeX files draw their letters as small pictures and name them `a65` for number 65. Text
+/// fonts of TeX number their letters like ASCII, and have some of their own below 32. In fonts for
+/// formulas the numbers mean something else, so this is a guess, and the reader is told.
+priv fn letter_by_number(name: str, code: u64) -> str {
+    let raw = std.bytes.of_str(name)
+    let n = "$code"
+    if raw.len() != n.len() + 1 || !name.ends_with(n) || !((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) { return "" }
+    match code {
+        11 => "ff", 12 => "fi", 13 => "fl", 14 => "ffi", 15 => "ffl",
+        16 => "ı", 17 => "ȷ", 25 => "ß", 26 => "æ", 27 => "œ", 28 => "ø",
+        34 => "”", 92 => "“", 123 => "–", 124 => "—", 127 => "¨",
+        _ => if code > 32 && code < 127 { letter(code.to_u32()) } else { "" },
+    }
+}
+
+priv fn all_hex(s: [u8]) -> bool {
+    for c in s { if hex_value(c) == 255 { return false } }
+    true
+}
+
+priv fn code_from_hex(s: [u8]) -> u32 {
+    let v: u32 = 0
+    for c in s { v = ((v & 0xFFFFFFF) << 4) | hex_value(c) }
+    v
+}
+
+/// Adds one letter, with ligatures and Arabic shapes turned back into plain letters.
+priv fn push_letter(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 { out.push_byte(cp.to_u8()); return }
+    if cp >= 0xFB00 && cp <= 0xFEFC {
+        let key = std.bytes.Bytes.new()
+        key.push_hex(cp.to_u64(), 4, .Upper)
+        if look_up(SHAPES, key.view_of()) is .Some(t) { out.push_str(t); return }
+    }
+    if cp >= 0xD800 && cp < 0xE000 || cp > 0x10FFFF { let _ = out.push_scalar(0xFFFD); return }
+    // The bullets of Symbol and Wingdings, as Word writes them.
+    if cp == 0xF0B7 || cp == 0xF0A7 || cp == 0xF0D8 || cp == 0xF0FC || cp == 0xF076 || cp == 0xF06E || cp == 0xF0A8 || cp == 0xF0A2 {
+        let _ = out.push_scalar(0x2022)
+        return
+    }
+    let _ = out.push_scalar(cp)
+}

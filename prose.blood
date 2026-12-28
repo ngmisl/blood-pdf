@@ -1,0 +1,179 @@
+/// From lines to text for reading: wrapped lines joined, headings marked, repeated headers and footers left out.
+namespace blood_pdf
+
+/// Letter size that most of the text has.
+pub fn body_size(lines: [Line]) -> f64 {
+    let sizes: Vec<f64> = []
+    let counts: Vec<u64> = []
+    for l in lines {
+        let hit = sizes.find_index { s => std.f64.abs(s - l.size) < 0.25 }
+        if hit is .Some(i) { counts[i] += l.text.len() } else { sizes.push(l.size); counts.push(l.text.len()) }
+    }
+    let best: u64 = 0
+    for i in 0..sizes.len() { if counts[i] > counts[best] { best = i } }
+    if sizes.is_empty() { 0.0 } else { sizes[best] }
+}
+
+pub struct Paragraph { pub text: str, pub heading: bool, pub y: f64 }
+
+/// Lines of one page as paragraphs. `body` is the size of ordinary text.
+pub fn paragraphs(lines: [Line], body: f64) -> Vec<Paragraph> {
+    let out: Vec<Paragraph> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let heading = is_heading(lines[i], body)
+        let text = std.bytes.Bytes.new()
+        text.push_str(lines[i].text)
+        let start = i
+        let right = right_edge(lines, i)
+        while i + 1 < lines.len() && goes_on(lines, start, i, right) {
+            i += 1
+            glue(mut text, lines[i].text)
+        }
+        let s = std.text.from_utf8_lossy(text.view_of())
+        if heading && !(ends_like_text(s) && s.len() > 60) { out.push(Paragraph { text: "# $s", heading: true, y: lines[start].y }) }
+        else { out.push(Paragraph { text: s, heading: false, y: lines[start].y }) }
+        i += 1
+    }
+    out
+}
+
+priv fn is_heading(l: Line, body: f64) -> bool { l.angle == 0 && l.cells == 1 && l.size >= 1.15 * body && l.text.len() > 2 && l.text.len() < 200 && has_letter(l.text) }
+
+priv fn has_letter(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0xC3 { return true } }
+    false
+}
+
+priv fn ends_like_text(s: str) -> bool { s.ends_with(".") || s.ends_with(",") || s.ends_with(";") }
+
+/// Where the text around line `i` ends on the right: the furthest end in its column nearby.
+priv fn right_edge(lines: [Line], i: u64) -> f64 {
+    let edge = lines[i].x1
+    let from = if i > 12 { i - 12 } else { 0 }
+    for k in from..std.num.min(lines.len(), i + 13) {
+        let l = lines[k]
+        if l.block == lines[i].block && l.cells == 1 && l.angle == lines[i].angle && std.f64.abs(l.size - lines[i].size) < 0.15 * lines[i].size && l.x0 < lines[i].x1 { edge = std.f64.max(edge, l.x1) }
+    }
+    edge
+}
+
+/// Is the line after `i` the same paragraph, which began with `start`?
+priv fn goes_on(lines: [Line], start: u64, i: u64, right: f64) -> bool {
+    let a = lines[i]
+    let b = lines[i + 1]
+    if a.block != b.block || a.angle != b.angle || a.cells != 1 || b.cells != 1 { return false }
+    if std.f64.abs(a.size - b.size) > 0.12 * a.size || a.bold != b.bold { return false }
+    let step = b.y - a.y
+    if step <= 0.0 || step > 1.9 * a.size { return false }
+    if starts_item(b.text) { return false }
+    // Not the same step as within the paragraph so far.
+    if i > start && step > 1.25 * (a.y - lines[i - 1].y) { return false }
+    let shift = b.x0 - a.x0
+    // In the middle of a sentence, also when the lines end where they like.
+    if std.f64.abs(shift) < 3.0 * a.size && a.x1 - a.x0 > 0.4 * (right - a.x0) && !ends_sentence(a.text) && starts_small(b.text) { return true }
+    if shift > 0.8 * a.size {
+        // Indented: the text of a list item goes on that way, everything else begins a paragraph.
+        if !(i == start && starts_item(a.text)) { return false }
+    }
+    // A line that had room for the next word ended on purpose.
+    let letters = std.num.max<u64>(1, letters_in(b.text))
+    let word = first_word(b.text).to_f64() * (b.x1 - b.x0) / letters.to_f64()
+    a.x1 + 0.2 * a.size + word > right - 0.02 * (right - a.x0)
+}
+
+priv fn ends_sentence(s: str) -> bool {
+    for c in [".", "!", "?", ":", ";", "…"] { if s.ends_with(c) { return true } }
+    false
+}
+
+priv fn starts_small(s: str) -> bool { !s.is_empty() && s.byte(0) >= 'a' && s.byte(0) <= 'z' }
+
+priv fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) { if (c & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn first_word(s: str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) {
+        if c == ' ' { break }
+        if (c & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// `•`, `-`, `3.`, `b)`, `(iv)`, `[12]` and the like, with something behind it.
+priv fn starts_item(s: str) -> bool {
+    let b = std.bytes.of_str(s).view_of()
+    let end = std.bytes.find_byte(b, 0, b.len(), ' ')
+    if end >= b.len() || end == 0 || end > 7 { return false }
+    let head = std.text.from_utf8_lossy(b[..end])
+    if "• ◦ ▪ ■ ● ○ – — - * ‣ ⁃ · □ ☐ ☑ ✓ ✔ ➢".split(" ").contains(head) { return true }
+    let last = b[end - 1]
+    if b[0] == '[' && last == ']' && end > 2 { return true }
+    if last != '.' && last != ')' { return false }
+    let inner = b[(if b[0] == '(' { 1 } else { 0 })..end - 1]
+    if inner.is_empty() || inner.len() > 4 { return false }
+    let digits: u64 = 0
+    let roman: u64 = 0
+    for c in inner {
+        if (c >= '0' && c <= '9') || c == '.' { digits += 1 }
+        if c == 'i' || c == 'v' || c == 'x' { roman += 1 }
+    }
+    digits == inner.len() || roman == inner.len() || (inner.len() == 1 && ((inner[0] >= 'a' && inner[0] <= 'z') || (inner[0] >= 'A' && inner[0] <= 'Z' && last == ')')))
+}
+
+/// Adds the next line. A word broken at the end of the line becomes whole again.
+priv fn glue(mut text: std.bytes.Bytes, next: str) {
+    let n = text.len()
+    let b = std.bytes.of_str(next).view_of()
+    if n >= 2 && text.byte(n - 2) == 0xC2 && text.byte(n - 1) == 0xAD { text.truncate(n - 2) }
+    else if n >= 2 && text.byte(n - 1) == '-' && is_word(text.byte(n - 2)) && !b.is_empty() && is_word(b[0]) {
+        let small = (b[0] >= 'a' && b[0] <= 'z') || b[0] >= 0xC3
+        // `Karl-` and `Heinz` keep the hyphen.
+        if small && !(text.byte(n - 2) >= 'A' && text.byte(n - 2) <= 'Z') { text.truncate(n - 1) }
+    } else { text.push_byte(' ') }
+    text.push_str(next)
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 }
+
+/// The line with every number as `#`, so that `Page 7` and `Page 8` are the same.
+priv fn shape(l: Line) -> str {
+    let out = std.bytes.Bytes.new()
+    let digit = false
+    for c in std.bytes.of_str(l.text) {
+        if c >= '0' && c <= '9' { if !digit { out.push_byte('#') }; digit = true } else { out.push_byte(c); digit = false }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv const MOST_HEADER: u64 = 4
+
+/// Which lines at the top and the bottom of a page also stand there on a page nearby.
+pub fn repeated(page: [Line], height: f64, near: [Vec<Line>]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(page.len(), false)
+    let order: Vec<u64> = []
+    for i in 0..page.len() { if page[i].angle == 0 { order.push(i) } }
+    order.sort_by { (a: u64, b: u64) -> Ordering => by_number(page[a].y, page[b].y) }
+    for up in [true, false] {
+        let run: Vec<u64> = []
+        for k in 0..std.num.min<u64>(order.len(), MOST_HEADER + 1) {
+            let i = order[if up { k } else { order.len() - 1 - k }]
+            let l = page[i]
+            if out[i] || (if up { l.y > 0.18 * height } else { l.y < 0.82 * height }) { break }
+            let form = shape(l)
+            // Rows of numbers may well look alike on two pages, and are no footer.
+            if l.cells > 2 && !has_letter(form) { break }
+            let same = false
+            for other in near { for o in other { if o.angle == 0 && std.f64.abs(o.y - l.y) < 4.0 && std.f64.abs(o.size - l.size) < 0.5 && shape(o) == form { same = true } } }
+            if !same { break }
+            run.push(i)
+        }
+        // More lines than that: the pages themselves are alike.
+        if run.len() <= MOST_HEADER { for i in run { out[i] = true } }
+    }
+    out
+}

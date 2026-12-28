@@ -1,0 +1,164 @@
+/// Character maps: which text, or which glyph number, a code in the page stands for.
+namespace blood_pdf
+
+/// Codes `lo..=hi` give the text at `at..at + len`, then the letter `last + (code - lo)`.
+@derive(Copy)
+priv struct Stretch { lo: u32, hi: u32, at: u64, len: u64, last: u32 }
+
+@derive(Copy)
+priv struct CodeSpace { lo: u32, hi: u32, size: u64 }
+
+priv struct CMap {
+    list: Vec<Stretch>,
+    text: std.bytes.Bytes,
+    spaces: Vec<CodeSpace>,
+    vertical: bool,
+}
+
+priv fn empty_map() -> CMap { CMap { list: [], text: std.bytes.Bytes.new(), spaces: [], vertical: false } }
+
+priv const MAX_MAP_ARGS: u64 = 400_000
+
+priv fn code_of(s: [u8]) -> u32 {
+    let v: u32 = 0
+    for c in s { v = ((v & 0xFFFFFF) << 8) | c.to_u32() }
+    v
+}
+
+/// Reads a `/ToUnicode` map or an embedded `/Encoding` map: both are written alike.
+priv fn read_cmap(s: [u8]) -> CMap {
+    let m = empty_map()
+    let pool = std.bytes.Bytes.new()
+    let args: Vec<Tok> = []
+    let at: u64 = 0
+    while true {
+        let t = next_tok(s, mut at, mut pool)
+        if t.kind is .End { break }
+        if !(t.kind is .Word) {
+            if args.len() < MAX_MAP_ARGS { args.push(t) }
+            continue
+        }
+        let w = s[t.from..t.to]
+        if std.bytes.eq(w, "endbfchar") { pairs(mut m, args.view_of(), pool.view_of()) }
+        else if std.bytes.eq(w, "endbfrange") { ranges(mut m, args.view_of(), pool.view_of()) }
+        else if std.bytes.eq(w, "endcidchar") { numbered(mut m, args.view_of(), pool.view_of(), 2) }
+        else if std.bytes.eq(w, "endcidrange") { numbered(mut m, args.view_of(), pool.view_of(), 3) }
+        else if std.bytes.eq(w, "endcodespacerange") {
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                let (a, b) = (args[i], args[i + 1])
+                if a.kind is .Str && b.kind is .Str && b.to > b.from {
+                    m.spaces.push(CodeSpace { lo: code_of(pool.view_of()[a.from..a.to]), hi: code_of(pool.view_of()[b.from..b.to]), size: b.to - b.from })
+                }
+                i += 2
+            }
+        } else if std.bytes.eq(w, "def") && args.len() >= 2 {
+            let (k, v) = (args[args.len() - 2], args[args.len() - 1])
+            if k.kind is .Name && v.kind is .Num && std.bytes.eq(s[k.from..k.to], "WMode") { m.vertical = v.num == 1.0 }
+        }
+        args.clear()
+        pool.clear()
+    }
+    m.list.sort_by { (a: Stretch, b: Stretch) -> Ordering => a.lo.cmp(b.lo) }
+    m
+}
+
+/// The map says that this code stands for nothing: its letters are with its neighbour.
+priv const NO_LETTER: u32 = 0xFFFFFFFF
+
+priv fn add_text(mut m: CMap, lo: u32, hi: u32, utf16: [u8]) {
+    let at = m.text.len()
+    push_utf16(mut m.text, utf16, false)
+    // The last letter is kept apart, because it counts up along the stretch.
+    let end = m.text.len()
+    if end == at { m.list.push(Stretch { lo, hi: lo, at, len: 0, last: NO_LETTER }); return }
+    let k = end - 1
+    while k > at && (m.text.byte(k) & 0xC0) == 0x80 { k -= 1 }
+    let last = scalar_at(m.text.view_of(), k)
+    m.text.truncate(k)
+    m.list.push(Stretch { lo, hi, at, len: k - at, last })
+}
+
+priv fn pairs(mut m: CMap, args: [Tok], pool: [u8]) {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let (a, b) = (args[i], args[i + 1])
+        if a.kind is .Str && b.kind is .Str {
+            let c = code_of(pool[a.from..a.to])
+            add_text(mut m, c, c, pool[b.from..b.to])
+        }
+        i += 2
+    }
+}
+
+priv fn ranges(mut m: CMap, args: [Tok], pool: [u8]) {
+    let i: u64 = 0
+    while i + 2 < args.len() {
+        let (a, b, d) = (args[i], args[i + 1], args[i + 2])
+        i += 3
+        if !(a.kind is .Str && b.kind is .Str) { continue }
+        let lo = code_of(pool[a.from..a.to])
+        let hi = code_of(pool[b.from..b.to])
+        if d.kind is .Str { if hi >= lo { add_text(mut m, lo, hi, pool[d.from..d.to]) } }
+        else if d.kind is .Open {
+            let c = lo
+            while i < args.len() && !(args[i].kind is .Close) {
+                let x = args[i]
+                if x.kind is .Str && c <= hi { add_text(mut m, c, c, pool[x.from..x.to]) }
+                if c < 0xFFFFFFFF { c += 1 }
+                i += 1
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn numbered(mut m: CMap, args: [Tok], pool: [u8], step: u64) {
+    let i: u64 = 0
+    while i + step <= args.len() {
+        let (a, b, v) = (args[i], args[i + step - 2], args[i + step - 1])
+        if a.kind is .Str && b.kind is .Str && v.kind is .Num {
+            let lo = code_of(pool[a.from..a.to])
+            let hi = code_of(pool[b.from..b.to])
+            if hi >= lo { m.list.push(Stretch { lo, hi, at: 0, len: 0, last: v.num.to_u32() }) }
+        }
+        i += step
+    }
+}
+
+priv fn stretch_of(m: CMap, code: u32) -> Option<Stretch> {
+    let lo: u64 = 0
+    let hi = m.list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.list[mid].lo <= code { lo = mid + 1 } else { hi = mid }
+    }
+    // Stretches may overlap: look a little further back for one that still holds the code.
+    let tries: u64 = 0
+    while lo > 0 && tries < 32 {
+        lo -= 1
+        tries += 1
+        let s = m.list[lo]
+        if code <= s.hi { return .Some(s) }
+    }
+    .None
+}
+
+/// Appends the text of `code`. False when the map has nothing usable for it.
+priv fn push_mapped(m: CMap, code: u32, mut out: std.bytes.Bytes) -> bool {
+    let .Some(s) = stretch_of(m, code) else { return false }
+    if s.last == NO_LETTER { return true }
+    let cp: u64 = s.last.to_u64() + (code - s.lo).to_u64()
+    if s.len == 0 && (cp == 0 || cp == 0xFFFD || (cp < 32 && cp != 9 && cp != 10 && cp != 13)) { return false }
+    out.push_bytes(m.text.view_of()[s.at..s.at + s.len])
+    push_letter(mut out, if cp > 0x10FFFF { 0xFFFD } else { cp.to_u32() })
+    true
+}
+
+priv fn scalar_at(s: [u8], i: u64) -> u32 {
+    let c = s[i].to_u32()
+    let k: u64 = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else if c >= 0xC0 { 1 } else { return c }
+    let v = if k == 3 { c & 7 } else if k == 2 { c & 15 } else { c & 31 }
+    for j in 1..=k { if i + j < s.len() { v = (v << 6) | (s[i + j].to_u32() & 63) } }
+    v
+}

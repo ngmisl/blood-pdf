@@ -1,0 +1,692 @@
+/// Follows the drawing commands of a page and notes every letter: what, where, how big,
+/// and whether a person could see it.
+namespace blood_pdf
+
+/// Why a person would not see a letter.
+@derive(Copy, Eq, Show)
+pub enum Hidden {
+    No,
+    Invisible,
+    SameColour,
+    Tiny,
+    Outside,
+    Covered,
+    UnderPicture,
+    LayerOff,
+    SeeThrough,
+}
+
+@derive(Copy)
+pub struct Glyph {
+    pub at: u64,
+    pub len: u64,
+    /// Where the letter starts on its line, from the top left of the page.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub size: f64,
+    /// Direction of reading in degrees, 0 is left to right, 90 is downwards.
+    pub angle: u64,
+    pub bold: bool,
+    pub blank: bool,
+    pub hidden: Hidden,
+    priv order: u64,
+}
+
+pub struct Page {
+    pub width: f64,
+    pub height: f64,
+    pub text: std.bytes.Bytes,
+    pub glyphs: Vec<Glyph>,
+    /// Letters whose code nothing in the file explains.
+    pub unknown: u64,
+    /// Letters known only by a number.
+    pub guessed: u64,
+    /// Zero-width and direction marks that were dropped from the text.
+    pub ghosts: u64,
+    /// How much of the page is pictures, 0 to 1.
+    pub picture: f64,
+    /// The text belongs to a scan: invisible letters behind or before its picture.
+    pub scan: bool,
+    /// Too much was painted to say what covers what.
+    pub blind: bool,
+}
+
+/// Fonts met so far, so each is read once for the whole file.
+pub struct Shelf {
+    priv ids: Vec<pdf.ObjId>,
+    priv fonts: Vec<Font>,
+    priv layers_off: Vec<pdf.ObjId>,
+}
+
+@derive(Copy)
+priv struct State {
+    ctm: Matrix,
+    clip: Area,
+    fill: Ink,
+    stroke: Ink,
+    fill_parts: u64,
+    stroke_parts: u64,
+    clear: bool,
+    clear_line: bool,
+    tints: bool,
+    line: f64,
+    font: u64,
+    size: f64,
+    gap: f64,
+    word: f64,
+    stretch: f64,
+    lead: f64,
+    rise: f64,
+    mode: u64,
+}
+
+priv struct Machine {
+    page: Page,
+    canvas: Canvas,
+    order: u64,
+    left: u64,
+    off: u64,
+}
+
+priv const MAX_TOKENS: u64 = 40_000_000
+priv const MAX_LETTERS: u64 = 2_000_000
+priv const MAX_NESTING: u64 = 16
+
+pub fn new_shelf(data: [u8], mut doc: pdf.Doc) -> Shelf {
+    let off = try switched_off(data, mut doc)
+    let shelf = Shelf { ids: [], fonts: [], layers_off: [] }
+    if off is .Ok(list) { for g in list { shelf.layers_off.push(g) } }
+    shelf
+}
+
+/// The layers the file opens with switched off.
+priv fn switched_off(data: [u8], mut doc: pdf.Doc) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let .Some((num, _)) = doc.root_ref else { return [] }
+    let root = pdf.get_obj(data, mut doc, num)?
+    let .Some(props) = entry(data, mut doc, root, "OCProperties")? else { return [] }
+    let .Some(d) = entry(data, mut doc, props, "D")? else { return [] }
+    let out: Vec<pdf.ObjId> = []
+    if name_entry(data, mut doc, d, "BaseState")? == "OFF" {
+        if entry(data, mut doc, props, "OCGs")? is .Some(all) {
+            let on: Vec<pdf.ObjId> = []
+            if entry(data, mut doc, d, "ON")? is .Some(x) { on = items(data, mut doc, x)? }
+            for g in items(data, mut doc, all)? { if !on.contains(g) { out.push(g) } }
+        }
+    }
+    if entry(data, mut doc, d, "OFF")? is .Some(x) { for g in items(data, mut doc, x)? { out.push(g) } }
+    out
+}
+
+priv fn is_off(data: [u8], mut doc: pdf.Doc, shelf: Shelf, group: pdf.ObjId) -> bool fails { pdf.Error } {
+    if shelf.layers_off.is_empty() { return false }
+    if shelf.layers_off.contains(group) { return true }
+    let .Some(g) = entry(data, mut doc, group, "OCGs")? else { return false }
+    if shelf.layers_off.contains(g) { return true }
+    let all = items(data, mut doc, g)?
+    for x in all { if !shelf.layers_off.contains(x) { return false } }
+    !all.is_empty()
+}
+
+/// Reads one page. A command that makes no sense is skipped, as every PDF viewer does.
+pub fn read_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageInfo) -> Page fails { pdf.Error } {
+    let id = pdf.get_obj(data, mut doc, info.obj_num)?
+    let paper = Area { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    if info.inh_mediabox is .Some(b) { paper = area_of(data, mut doc, b, paper)? }
+    if info.inh_cropbox is .Some(b) {
+        let c = common(area_of(data, mut doc, b, paper)?, paper)
+        if c.x1 - c.x0 > 1.0 && c.y1 - c.y0 > 1.0 { paper = c }
+    }
+    let (w, h) = (paper.x1 - paper.x0, paper.y1 - paper.y0)
+    let turn = (((info.inh_rotate ?? 0) % 360) + 360) % 360
+    let base = match turn {
+        90 => Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: 0.0 - paper.y0, f: 0.0 - paper.x0 },
+        180 => Matrix { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: paper.x1, f: 0.0 - paper.y0 },
+        270 => Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: paper.y1, f: paper.x1 },
+        _ => Matrix { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0 - paper.x0, f: paper.y1 },
+    }
+    let (width, height) = if turn == 90 || turn == 270 { (h, w) } else { (w, h) }
+    let m = Machine {
+        page: Page { width, height, text: std.bytes.Bytes.new(), glyphs: [], unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false },
+        canvas: blank_canvas(width, height), order: 0, left: MAX_TOKENS, off: 0,
+    }
+    let st = State {
+        ctm: base, clip: Area { x0: 0.0, y0: 0.0, x1: width, y1: height }, fill: gray(0.0), stroke: gray(0.0), fill_parts: 1, stroke_parts: 1,
+        clear: false, clear_line: false, tints: false, line: 1.0, font: 0, size: 0.0, gap: 0.0, word: 0.0, stretch: 1.0, lead: 0.0, rise: 0.0, mode: 0,
+    }
+    let stream = page_stream(data, mut doc, id)?
+    draw(data, mut doc, mut shelf, stream, info.inh_resources, st, mut m, 0)?
+    notes_on_page(data, mut doc, mut shelf, id, st, mut m)?
+    settle(mut m)
+    move m.page
+}
+
+priv fn area_of(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, or: Area) -> Area fails { pdf.Error } {
+    let at = pdf.resolve_obj(data, mut doc, id)?
+    let v = numbers(data, mut doc, at)?
+    if v.len() < 4 { return or }
+    let r = with_point(with_point(nothing(), v[0], v[1]), v[2], v[3])
+    if r.x1 - r.x0 < 1.0 || r.y1 - r.y0 < 1.0 || r.x1 - r.x0 > 1.0e6 || r.y1 - r.y0 > 1.0e6 { or } else { r }
+}
+
+priv fn page_stream(data: [u8], mut doc: pdf.Doc, page: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let .Some(c) = entry(data, mut doc, page, "Contents")? else { return [] }
+    if pdf.arena_get(doc.arena, c) is .Stream { .. } { return stream_bytes(data, mut doc, c)? }
+    let out = std.bytes.Bytes.new()
+    for part in items(data, mut doc, c)? {
+        if !(pdf.arena_get(doc.arena, part) is .Stream { .. }) { continue }
+        out.push_bytes(stream_bytes(data, mut doc, part)?)
+        out.push_byte('\n')
+        if out.len() > MAX_STREAM { fail .LimitExceeded { what: "page length" } }
+    }
+    out.into_vec()
+}
+
+/// Filled-in form fields, stamps and text boxes: they lie on top of the page.
+priv fn notes_on_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, page: pdf.ObjId, st: State, mut m: Machine) fails { pdf.Error } {
+    let .Some(list) = entry(data, mut doc, page, "Annots")? else { return }
+    for a in items(data, mut doc, list)? {
+        let flags = number_entry(data, mut doc, a, "F", 0.0)?.to_u64()
+        let kind = name_entry(data, mut doc, a, "Subtype")?
+        if (flags & 34) != 0 || kind == "Popup" { continue }
+        let letters = m.page.glyphs.len()
+        draw_note(data, mut doc, mut shelf, a, st, mut m)?
+        // Forms filled in by a program often hold a value without a drawing of it. Viewers draw it themselves.
+        if kind == "Widget" && m.page.glyphs.len() == letters { write_value(data, mut doc, a, st, mut m)? }
+    }
+}
+
+priv fn draw_note(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, a: pdf.ObjId, st: State, mut m: Machine) fails { pdf.Error } {
+    let .Some(ap) = entry(data, mut doc, a, "AP")? else { return }
+    let .Some(look) = entry(data, mut doc, ap, "N")? else { return }
+    if !(pdf.arena_get(doc.arena, look) is .Stream { .. }) {
+        let state = name_entry(data, mut doc, a, "AS")?
+        if state.is_empty() { return }
+        let .Some(x) = entry(data, mut doc, look, state)? else { return }
+        look = x
+    }
+    let .Some(r) = entry(data, mut doc, a, "Rect")? else { return }
+    let target = area_of(data, mut doc, r, nothing())?
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, look) else { return }
+    let own = matrix_entry(data, mut doc, dict)?
+    let box = nothing()
+    if entry(data, mut doc, dict, "BBox")? is .Some(b) { box = moved(own, area_of(data, mut doc, b, nothing())?) }
+    if is_nothing(target) || is_nothing(box) || box.x1 - box.x0 <= 0.0 || box.y1 - box.y0 <= 0.0 { return }
+    let sx = (target.x1 - target.x0) / (box.x1 - box.x0)
+    let sy = (target.y1 - target.y0) / (box.y1 - box.y0)
+    let fit = Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: target.x0 - box.x0 * sx, f: target.y0 - box.y0 * sy }
+    form(data, mut doc, mut shelf, look, .None, State { ctm: times(fit, st.ctm), ..st }, mut m, 1)?
+}
+
+/// The value of a text field or a list, at the place of the field. A field may get both from its parent.
+priv fn write_value(data: [u8], mut doc: pdf.Doc, field: pdf.ObjId, st: State, mut m: Machine) fails { pdf.Error } {
+    let .Some(r) = entry(data, mut doc, field, "Rect")? else { return }
+    let at = field
+    let kind = ""
+    let value: Option<pdf.ObjId> = .None
+    for _ in 0..8 {
+        if kind.is_empty() { kind = name_entry(data, mut doc, at, "FT")? }
+        if value is .None { value = entry(data, mut doc, at, "V")? }
+        if entry(data, mut doc, at, "Parent")? is .Some(up) { at = up } else { break }
+    }
+    if kind != "Tx" && kind != "Ch" { return }
+    let .Some(v) = value else { return }
+    let text = text_string(data, doc, v)
+    if text.is_empty() {
+        let all: Vec<str> = []
+        for x in items(data, mut doc, v)? { all.push(text_string(data, doc, x)) }
+        text = std.text.join(all, ", ")
+    }
+    let box = moved(st.ctm, area_of(data, mut doc, r, nothing())?)
+    if text.is_empty() || is_nothing(box) { return }
+    let from = m.page.text.len()
+    m.page.text.push_str(text)
+    let size = std.f64.min(12.0, 0.7 * (box.y1 - box.y0))
+    m.page.glyphs.push(Glyph {
+        at: from, len: text.len(), x: box.x0 + 2.0, y: box.y1 - 0.25 * (box.y1 - box.y0), width: std.f64.min(box.x1 - box.x0 - 2.0, 0.5 * size * text.len().to_f64())
+        size, angle: 0, bold: false, blank: false, hidden: .No, order: m.order
+    })
+}
+
+priv fn matrix_entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> Matrix fails { pdf.Error } {
+    let .Some(id) = entry(data, mut doc, dict, "Matrix")? else { return identity() }
+    let v = numbers(data, mut doc, id)?
+    if v.len() < 6 { return identity() }
+    Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+}
+
+/// A drawing inside the page, with its own fonts and its own frame.
+priv fn form(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, id: pdf.ObjId, outer: Option<pdf.ObjId>, st: State, mut m: Machine, deep: u64) fails { pdf.Error } {
+    if deep > MAX_NESTING { return }
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, id) else { return }
+    let off = false
+    if entry(data, mut doc, dict, "OC")? is .Some(g) { off = is_off(data, mut doc, shelf, g)? }
+    let ctm = times(matrix_entry(data, mut doc, dict)?, st.ctm)
+    let clip = st.clip
+    if entry(data, mut doc, dict, "BBox")? is .Some(b) {
+        let r = area_of(data, mut doc, b, nothing())?
+        if !is_nothing(r) { clip = common(clip, moved(ctm, r)) }
+    }
+    let res = entry(data, mut doc, dict, "Resources")?
+    let s = stream_bytes(data, mut doc, id)?
+    if off { m.off += 1 }
+    draw(data, mut doc, mut shelf, s, if res is .Some(_) { res } else { outer }, State { ctm, clip, ..st }, mut m, deep)?
+    if off { m.off -= 1 }
+}
+
+/// The shape being drawn: exact boxes where it is made of boxes, else the space it takes.
+priv struct Path {
+    boxes: Vec<Area>,
+    loose: Area,
+    all: Area,
+    corners: Vec<(f64, f64)>,
+    curved: bool,
+}
+
+priv fn end_part(mut p: Path) {
+    let n = p.corners.len()
+    if n == 0 { return }
+    let r = nothing()
+    for (x, y) in p.corners { r = with_point(r, x, y) }
+    p.all = with_point(with_point(p.all, r.x0, r.y0), r.x1, r.y1)
+    let square = !p.curved && n >= 4 && n <= 5
+    if square {
+        for (x, y) in p.corners {
+            let side = std.f64.abs(x - r.x0) < 0.01 || std.f64.abs(x - r.x1) < 0.01
+            let level = std.f64.abs(y - r.y0) < 0.01 || std.f64.abs(y - r.y1) < 0.01
+            if !side || !level { square = false }
+        }
+    }
+    if square { if p.boxes.len() < 100_000 { p.boxes.push(r) } }
+    else { p.loose = with_point(with_point(p.loose, r.x0, r.y0), r.x1, r.y1) }
+    p.corners.clear()
+    p.curved = false
+}
+
+priv fn clear_path(mut p: Path) {
+    p.boxes.clear()
+    p.corners.clear()
+    p.loose = nothing()
+    p.all = nothing()
+    p.curved = false
+}
+
+priv fn arg(args: [Tok], from_end: u64) -> f64 {
+    if args.len() < from_end { 0.0 } else { args[args.len() - from_end].num }
+}
+
+priv fn draw(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, s: [u8], res: Option<pdf.ObjId>, start: State, mut m: Machine, deep: u64) fails { pdf.Error } {
+    let st = start
+    let saved: Vec<State> = []
+    let args: Vec<Tok> = []
+    let pool = std.bytes.Bytes.new()
+    let path = Path { boxes: [], loose: nothing(), all: nothing(), corners: [], curved: false }
+    let clips = false
+    let tm = identity()
+    let line = identity()
+    // For each open marked part: does it switch the text off?
+    let marks: Vec<bool> = []
+    let at: u64 = 0
+    while true {
+        let t = next_tok(s, mut at, mut pool)
+        if m.left == 0 { fail .LimitExceeded { what: "drawing commands on one page" } }
+        m.left -= 1
+        if t.kind is .End { break }
+        if !(t.kind is .Word) {
+            if args.len() < 100_000 { args.push(t) }
+            continue
+        }
+        let w = std.text.from_utf8_lossy(s[t.from..t.to])
+        match w {
+            "q" => if saved.len() < 4096 { saved.push(st) },
+            "Q" => if saved.len() > 0 { st = saved[saved.len() - 1]; saved.truncate(saved.len() - 1) },
+            "cm" => if args.len() >= 6 { st.ctm = times(matrix_args(args), st.ctm) },
+            "w" => st.line = arg(args, 1),
+            "gs" => if named(data, mut doc, res, "ExtGState", s, args)? is .Some(g) { graphics_state(data, mut doc, mut shelf, g, mut st)? },
+            // Shapes.
+            "re" => if args.len() >= 4 {
+                end_part(mut path)
+                let (x, y, dx, dy) = (arg(args, 4), arg(args, 3), arg(args, 2), arg(args, 1))
+                path.corners.push(place(st.ctm, x, y))
+                path.corners.push(place(st.ctm, x + dx, y))
+                path.corners.push(place(st.ctm, x + dx, y + dy))
+                path.corners.push(place(st.ctm, x, y + dy))
+                end_part(mut path)
+            },
+            "m" => { end_part(mut path); path.corners.push(place(st.ctm, arg(args, 2), arg(args, 1))) },
+            "l" => if path.corners.len() < 100_000 { path.corners.push(place(st.ctm, arg(args, 2), arg(args, 1))) },
+            "c" | "v" | "y" => {
+                path.curved = true
+                for k in 0..args.len() / 2 { if path.corners.len() < 100_000 { path.corners.push(place(st.ctm, args[2 * k].num, args[2 * k + 1].num)) } }
+            },
+            "h" => end_part(mut path),
+            "W" | "W*" => clips = true,
+            "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "S" | "s" | "n" => {
+                end_part(mut path)
+                if m.off == 0 && w != "n" { paint_path(mut m, path, st, w != "S" && w != "s", w != "f" && w != "F" && w != "f*") }
+                if clips && !is_nothing(path.all) { st.clip = common(st.clip, path.all) }
+                clips = false
+                clear_path(mut path)
+            },
+            "sh" => { m.order += 1; paint(mut m.canvas, st.clip, mixed(), false, false, m.order) },
+            // Colours.
+            "g" => { st.fill = gray(arg(args, 1)); st.fill_parts = 1 },
+            "G" => { st.stroke = gray(arg(args, 1)); st.stroke_parts = 1 },
+            "rg" => { st.fill = Ink { r: arg(args, 3), g: arg(args, 2), b: arg(args, 1), known: true }; st.fill_parts = 3 },
+            "RG" => { st.stroke = Ink { r: arg(args, 3), g: arg(args, 2), b: arg(args, 1), known: true }; st.stroke_parts = 3 },
+            "k" => { st.fill = from_cmyk(arg(args, 4), arg(args, 3), arg(args, 2), arg(args, 1)); st.fill_parts = 4 },
+            "K" => { st.stroke = from_cmyk(arg(args, 4), arg(args, 3), arg(args, 2), arg(args, 1)); st.stroke_parts = 4 },
+            "cs" => { st.fill_parts = colour_parts(data, mut doc, res, s, args)?; st.fill = first_ink(st.fill_parts) },
+            "CS" => { st.stroke_parts = colour_parts(data, mut doc, res, s, args)?; st.stroke = first_ink(st.stroke_parts) },
+            "sc" | "scn" => st.fill = ink_args(args, st.fill_parts),
+            "SC" | "SCN" => st.stroke = ink_args(args, st.stroke_parts),
+            // Text.
+            "BT" => { tm = identity(); line = identity() },
+            "Tf" => {
+                if args.len() >= 1 { st.size = arg(args, 1) }
+                st.font = 0
+                if args.len() >= 2 {
+                    if named(data, mut doc, res, "Font", s, args.view_of()[..args.len() - 1])? is .Some(f) { st.font = font_on(data, mut doc, mut shelf, f) }
+                }
+            },
+            "Tc" => st.gap = arg(args, 1),
+            "Tw" => st.word = arg(args, 1),
+            "Tz" => st.stretch = arg(args, 1) / 100.0,
+            "TL" => st.lead = arg(args, 1),
+            "Ts" => st.rise = arg(args, 1),
+            "Tr" => st.mode = arg(args, 1).to_u64(),
+            "Td" => { line = times(shift(arg(args, 2), arg(args, 1)), line); tm = line },
+            "TD" => { st.lead = 0.0 - arg(args, 1); line = times(shift(arg(args, 2), arg(args, 1)), line); tm = line },
+            "Tm" => if args.len() >= 6 { line = matrix_args(args); tm = line },
+            "T*" => { line = times(shift(0.0, 0.0 - st.lead), line); tm = line },
+            "Tj" | "TJ" => show_all(shelf, args, pool.view_of(), st, mut tm, mut m)?,
+            "'" | "\"" => {
+                if w == "\"" && args.len() >= 3 { st.word = arg(args, 3); st.gap = arg(args, 2) }
+                line = times(shift(0.0, 0.0 - st.lead), line)
+                tm = line
+                show_all(shelf, args, pool.view_of(), st, mut tm, mut m)?
+            },
+            "Do" => if named(data, mut doc, res, "XObject", s, args)? is .Some(x) { object(data, mut doc, mut shelf, x, res, st, mut m, deep)? },
+            "BI" => {
+                skip_picture(s, mut at)
+                picture(mut m, st, true)
+            },
+            "BMC" => if marks.len() < 100_000 { marks.push(false) },
+            "BDC" => if marks.len() < 100_000 {
+                let off = false
+                if args.len() == 2 && args[0].kind is .Name && args[1].kind is .Name && std.bytes.eq(s[args[0].from..args[0].to], "OC") {
+                    if named(data, mut doc, res, "Properties", s, args)? is .Some(g) { off = is_off(data, mut doc, shelf, g)? }
+                }
+                if off { m.off += 1 }
+                marks.push(off)
+            },
+            "EMC" => if marks.len() > 0 {
+                if marks[marks.len() - 1] { m.off -= 1 }
+                marks.truncate(marks.len() - 1)
+            },
+            _ => {},
+        }
+        args.clear()
+        pool.clear()
+    }
+    // A part left open ends with the stream.
+    for off in marks { if off { m.off -= 1 } }
+}
+
+priv fn shift(x: f64, y: f64) -> Matrix { Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+
+priv fn matrix_args(args: [Tok]) -> Matrix {
+    Matrix { a: arg(args, 6), b: arg(args, 5), c: arg(args, 4), d: arg(args, 3), e: arg(args, 2), f: arg(args, 1) }
+}
+
+/// The resource the last name in `args` stands for.
+priv fn named(data: [u8], mut doc: pdf.Doc, res: Option<pdf.ObjId>, group: [u8], s: [u8], args: [Tok]) -> Option<pdf.ObjId> fails { pdf.Error } {
+    if args.is_empty() { return .None }
+    let t = args[args.len() - 1]
+    if !(t.kind is .Name) { return .None }
+    let .Some(raw) = res else { return .None }
+    let r = pdf.resolve_obj(data, mut doc, raw)?
+    let .Some(table) = entry(data, mut doc, r, group)? else { return .None }
+    entry(data, mut doc, table, plain_name(s[t.from..t.to]).view_of())?
+}
+
+/// The place of a font on the shelf, plus one. An unreadable font still holds its place.
+priv fn font_on(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, id: pdf.ObjId) -> u64 {
+    for i in 0..shelf.ids.len() { if shelf.ids[i] == id { return i + 1 } }
+    let f = try load_font(data, mut doc, id)
+    shelf.ids.push(id)
+    match move f {
+        .Ok(x) => shelf.fonts.push(x),
+        .Err(_) => shelf.fonts.push(blank_font()),
+    }
+    shelf.fonts.len()
+}
+
+priv fn graphics_state(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, g: pdf.ObjId, mut st: State) fails { pdf.Error } {
+    if entry(data, mut doc, g, "ca")? is .Some(v) { let a = number(data, doc, v) ?? 1.0; st.clear = a < 0.05; st.tints = a < 0.95 }
+    if entry(data, mut doc, g, "CA")? is .Some(v) { st.clear_line = (number(data, doc, v) ?? 1.0) < 0.05 }
+    if entry(data, mut doc, g, "BM")? is .Some(v) { if !is_name(data, doc, v, "Normal") && !is_name(data, doc, v, "Compatible") { st.tints = true } }
+    if entry(data, mut doc, g, "SMask")? is .Some(v) { if !is_name(data, doc, v, "None") { st.tints = true } }
+    if entry(data, mut doc, g, "LW")? is .Some(v) { st.line = number(data, doc, v) ?? 1.0 }
+    if entry(data, mut doc, g, "Font")? is .Some(v) {
+        let pair = items(data, mut doc, v)?
+        if pair.len() == 2 { st.font = font_on(data, mut doc, mut shelf, pair[0]); st.size = number(data, doc, pair[1]) ?? 0.0 }
+    }
+}
+
+/// 1, 3 or 4 parts for grey, RGB and CMYK. 0 for a colour space this reader does not follow.
+priv fn colour_parts(data: [u8], mut doc: pdf.Doc, res: Option<pdf.ObjId>, s: [u8], args: [Tok]) -> u64 fails { pdf.Error } {
+    if args.is_empty() || !(args[args.len() - 1].kind is .Name) { return 0 }
+    let t = args[args.len() - 1]
+    let w = s[t.from..t.to]
+    if std.bytes.eq(w, "DeviceGray") || std.bytes.eq(w, "G") { return 1 }
+    if std.bytes.eq(w, "DeviceRGB") || std.bytes.eq(w, "RGB") { return 3 }
+    if std.bytes.eq(w, "DeviceCMYK") || std.bytes.eq(w, "CMYK") { return 4 }
+    let .Some(space) = named(data, mut doc, res, "ColorSpace", s, args)? else { return 0 }
+    let kind = name_of(data, doc, space)
+    let parts = items(data, mut doc, space)?
+    if !parts.is_empty() { kind = name_of(data, doc, parts[0]) }
+    match kind {
+        "DeviceGray" | "CalGray" => 1,
+        "DeviceRGB" | "CalRGB" => 3,
+        "DeviceCMYK" => 4,
+        "ICCBased" => if parts.len() > 1 { number_entry(data, mut doc, parts[1], "N", 0.0)?.to_u64() } else { 0 },
+        _ => 0,
+    }
+}
+
+priv fn first_ink(parts: u64) -> Ink { if parts == 1 || parts == 3 || parts == 4 { gray(0.0) } else { mixed() } }
+
+priv fn ink_args(args: [Tok], parts: u64) -> Ink {
+    if args.len() != parts { return mixed() }
+    match parts {
+        1 => gray(arg(args, 1)),
+        3 => Ink { r: arg(args, 3), g: arg(args, 2), b: arg(args, 1), known: true },
+        4 => from_cmyk(arg(args, 4), arg(args, 3), arg(args, 2), arg(args, 1)),
+        _ => mixed(),
+    }
+}
+
+priv fn paint_path(mut m: Machine, p: Path, st: State, fills: bool, strokes: bool) {
+    m.order += 1
+    if fills && !st.clear {
+        if !is_nothing(p.loose) { paint(mut m.canvas, common(p.loose, st.clip), mixed(), false, false, m.order) }
+        for r in p.boxes { paint(mut m.canvas, common(r, st.clip), st.fill, !st.tints, false, m.order) }
+    }
+    if strokes && !st.clear_line && !is_nothing(p.all) {
+        // A thick line can serve as the background of a title.
+        let half = 0.5 * st.line * std.f64.sqrt(std.f64.abs(st.ctm.a * st.ctm.d - st.ctm.b * st.ctm.c))
+        if half >= 1.5 {
+            let r = Area { x0: p.all.x0 - half, y0: p.all.y0 - half, x1: p.all.x1 + half, y1: p.all.y1 + half }
+            paint(mut m.canvas, common(r, st.clip), mixed(), false, false, m.order)
+        }
+    }
+}
+
+priv fn picture(mut m: Machine, st: State, covers: bool) {
+    if m.off > 0 || st.clear { return }
+    m.order += 1
+    let r = common(moved(st.ctm, Area { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }), st.clip)
+    paint(mut m.canvas, r, mixed(), covers && !st.tints, true, m.order)
+}
+
+priv fn object(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, x: pdf.ObjId, res: Option<pdf.ObjId>, st: State, mut m: Machine, deep: u64) fails { pdf.Error } {
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, x) else { return }
+    let kind = name_entry(data, mut doc, dict, "Subtype")?
+    if kind == "Form" { form(data, mut doc, mut shelf, x, res, st, mut m, deep + 1)?; return }
+    if kind != "Image" { return }
+    if entry(data, mut doc, dict, "OC")? is .Some(g) { if is_off(data, mut doc, shelf, g)? { return } }
+    let holes = entry(data, mut doc, dict, "SMask")? is .Some(_) || entry(data, mut doc, dict, "Mask")? is .Some(_) || entry(data, mut doc, dict, "ImageMask")? is .Some(_)
+    picture(mut m, st, !holes)
+}
+
+/// Steps over a picture that stands in the middle of the commands.
+priv fn skip_picture(s: [u8], mut at: u64) {
+    let n = s.len()
+    let p = std.bytes.find(s, at, n, b"ID")
+    while p < n {
+        p = std.bytes.find(s, p + 1, n, b"EI")
+        if p + 2 >= n || (is_blank(s[p - 1]) && is_blank(s[p + 2])) { break }
+    }
+    at = std.num.min<u64>(p + 2, n)
+}
+
+priv fn show_all(shelf: Shelf, args: [Tok], pool: [u8], st: State, mut tm: Matrix, mut m: Machine) fails { pdf.Error } {
+    if st.font == 0 { return }
+    for t in args {
+        if t.kind is .Str { show(shelf.fonts[st.font - 1], pool[t.from..t.to], st, mut tm, mut m)? }
+        else if t.kind is .Num {
+            let by = 0.0 - t.num * 0.001 * st.size
+            tm = times(if shelf.fonts[st.font - 1].vertical { shift(0.0, by) } else { shift(by * st.stretch, 0.0) }, tm)
+        }
+    }
+}
+
+priv fn show(f: Font, s: [u8], st: State, mut tm: Matrix, mut m: Machine) fails { pdf.Error } {
+    m.order += 1
+    let i: u64 = 0
+    while i < s.len() {
+        let (code, took) = next_code(f, s, i)
+        i += took
+        let w = code_width(f, code)
+        let all = times(tm, st.ctm)
+        // Which way the text runs, and how long one unit of it is on the page.
+        let (ux, uy) = if f.vertical { (0.0 - all.c * st.size, 0.0 - all.d * st.size) } else { (all.a * st.size * st.stretch, all.b * st.size * st.stretch) }
+        let run = std.f64.sqrt(ux * ux + uy * uy)
+        let flat = std.f64.abs(all.a * all.d - all.b * all.c) * st.size * st.size * std.f64.abs(st.stretch)
+        if run > 1.0e-9 && run < 1.0e7 {
+            let at = m.page.text.len()
+            let known = push_code(f, code, mut m.page.text)
+            if !known { let _ = m.page.text.push_scalar(0xFFFD) }
+            m.page.ghosts += drop_ghosts(mut m.page.text, at)
+            let len = m.page.text.len() - at
+            if len > 0 {
+                let blank = all_blank(m.page.text.view_of()[at..at + len])
+                if !known && !blank { m.page.unknown += 1 }
+                if f.guessed && !blank { m.page.guessed += 1 }
+                let (x, y) = place(all, 0.0, st.rise)
+                let turn = std.f64.round(std.f64.atan2(uy, ux) * 57.29577951308232)
+                let angle = (if turn < 0.0 { turn + 360.0 } else { turn }).to_u64() % 360
+                // Spacing the page asks for between letters belongs to the letter, not to a gap.
+                let spread = if st.size > 0.0 && st.gap > 0.0 && st.gap < st.size { st.gap / st.size } else { 0.0 }
+                let g = Glyph { at, len, x, y, width: run * (if f.vertical { 1.0 } else { w + spread }), size: flat / run, angle, bold: f.bold, blank, hidden: .No, order: m.order }
+                g.hidden = why_hidden(m, st, g, ux / run, uy / run)
+                if m.page.glyphs.len() >= MAX_LETTERS { fail .LimitExceeded { what: "letters on one page" } }
+                m.page.glyphs.push(g)
+            }
+        }
+        let extra = st.gap + (if code == 32 && took == 1 { st.word } else { 0.0 })
+        tm = times(if f.vertical { shift(0.0, 0.0 - st.size + extra) } else { shift((w * st.size + extra) * st.stretch, 0.0) }, tm)
+    }
+}
+
+/// The middle of a letter: along its line by half its width, and up by a third of its size.
+priv fn middle(g: Glyph, dx: f64, dy: f64) -> (f64, f64) {
+    (g.x + dx * g.width * 0.5 + dy * g.size * 0.3, g.y + dy * g.width * 0.5 - dx * g.size * 0.3)
+}
+
+priv fn why_hidden(m: Machine, st: State, g: Glyph, dx: f64, dy: f64) -> Hidden {
+    if m.off > 0 { return .LayerOff }
+    if st.mode % 4 == 3 { return .Invisible }
+    let (x, y) = middle(g, dx, dy)
+    if x < st.clip.x0 - 1.0 || x > st.clip.x1 + 1.0 || y < st.clip.y0 - 1.0 || y > st.clip.y1 + 1.0 { return .Outside }
+    if g.size < 2.0 && g.size < 0.005 * std.f64.min(m.page.width, m.page.height) { return .Tiny }
+    let fills = st.mode % 4 != 1
+    let strokes = st.mode % 4 == 1 || st.mode % 4 == 2
+    if (!fills || st.clear) && (!strokes || st.clear_line) { return .SeeThrough }
+    let .Some(c) = cell_at(m.canvas, x, y) else { return .No }
+    if (!fills || same_ink(st.fill, c.ink)) && (!strokes || same_ink(st.stroke, c.ink)) { return .SameColour }
+    .No
+}
+
+/// Once all is drawn: which letters lie under something, and is this page a scan?
+priv fn settle(mut m: Machine) {
+    m.page.blind = m.canvas.left == 0
+    let seen: u64 = 0
+    let behind: u64 = 0
+    for i in 0..m.page.glyphs.len() {
+        let g = m.page.glyphs[i]
+        if g.blank { continue }
+        if g.hidden is .No {
+            let turn = g.angle.to_f64() / 57.29577951308232
+            let (x, y) = middle(g, std.f64.cos(turn), std.f64.sin(turn))
+            if cell_at(m.canvas, x, y) is .Some(c) {
+                if c.order > g.order { m.page.glyphs[i].hidden = if c.picture { .UnderPicture } else { .Covered } }
+            }
+        }
+        let h = m.page.glyphs[i].hidden
+        if h is .No { seen += 1 } else if h is .Invisible | .UnderPicture { behind += 1 }
+    }
+    let shown: u64 = 0
+    for c in m.canvas.cells { if c.picture { shown += 1 } }
+    m.page.picture = shown.to_f64() / m.canvas.cells.len().to_f64()
+    // Scanners put the text they recognised behind the picture. That is what the page shows.
+    if behind > 0 && m.page.picture > 0.5 && behind > 4 * seen {
+        m.page.scan = true
+        for i in 0..m.page.glyphs.len() {
+            if m.page.glyphs[i].hidden is .Invisible | .UnderPicture { m.page.glyphs[i].hidden = .No }
+        }
+    }
+}
+
+priv fn is_blank_letter(cp: u32) -> bool {
+    cp <= 32 || cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+priv fn all_blank(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_blank_letter(scalar_at(s, i)) { return false }
+        i += 1
+        while i < s.len() && (s[i] & 0xC0) == 0x80 { i += 1 }
+    }
+    true
+}
+
+/// Marks nobody sees: zero-width letters, direction switches, tag letters. Joiners stay,
+/// Persian and Indian scripts need them.
+priv fn is_ghost(cp: u32) -> bool {
+    cp == 0x200B || cp == 0x200E || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF || (cp >= 0xE0000 && cp <= 0xE007F)
+}
+
+/// Letters that every font gives its own meaning: small flags, icons. Nobody can tell what they show.
+priv fn is_private(cp: u32) -> bool { (cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0x10FFFD) }
+
+/// Takes such marks out of the end of `text`, from `at` on. Returns how many there were.
+priv fn drop_ghosts(mut text: std.bytes.Bytes, at: u64) -> u64 {
+    let any = false
+    for i in at..text.len() { if text.byte(i) >= 0xE2 { any = true } }
+    if !any { return 0 }
+    let kept = std.bytes.Bytes.new()
+    let gone: u64 = 0
+    let i = at
+    while i < text.len() {
+        let cp = scalar_at(text.view_of(), i)
+        if is_ghost(cp) { gone += 1 } else { let _ = kept.push_scalar(if is_private(cp) { ' ' } else { cp }) }
+        i += 1
+        while i < text.len() && (text.byte(i) & 0xC0) == 0x80 { i += 1 }
+    }
+    text.truncate(at)
+    text.push_bytes(kept.view_of())
+    gone
+}

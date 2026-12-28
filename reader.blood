@@ -1,0 +1,128 @@
+/// One open file: pages are read once, when somebody asks for them.
+namespace blood_pdf
+
+pub struct Sheet {
+    pub lines: Vec<Line>,
+    pub height: f64,
+    /// Letters that a person sees, and those that nobody would.
+    pub letters: u64,
+    pub hidden: u64,
+    pub unknown: u64,
+    pub guessed: u64,
+    pub ghosts: u64,
+    pub picture: f64,
+    pub scan: bool,
+    /// What a person would not see, and why.
+    pub unseen: Vec<Unseen>,
+    /// Why the page could not be read, or nothing.
+    pub trouble: str,
+}
+
+pub struct Unseen { pub why: Hidden, pub text: str }
+
+pub struct Reader {
+    pub data: Vec<u8>,
+    pub doc: pdf.Doc,
+    pub pages: Vec<pdf.PageInfo>,
+    pub repaired: bool,
+    priv shelf: Shelf,
+    priv sheets: Vec<Option<Sheet>>,
+}
+
+pub fn open(move file: Vec<u8>) -> Reader fails { pdf.Error } {
+    let Opened { data, doc, pages, repaired } = open_pdf(move file)?
+    let shelf = new_shelf(data, mut doc)
+    let sheets: Vec<Option<Sheet>> = []
+    for _ in 0..pages.len() { sheets.push(.None) }
+    Reader { data, doc: move doc, pages, repaired, shelf: move shelf, sheets }
+}
+
+/// Page `i`, counted from 0. A page that can't be read says so and does not stop the others.
+pub fn sheet(mut r: Reader, i: u64) -> Sheet requires i < r.pages.len() {
+    if r.sheets[i] is .Some(s) { return s.clone() }
+    let page = try read_page(r.data, mut r.doc, mut r.shelf, r.pages[i])
+    let s = match move page {
+        .Ok(p) => {
+            let (letters, hidden) = (0u64, 0u64)
+            for g in p.glyphs { if !g.blank { if g.hidden is .No { letters += 1 } else { hidden += 1 } } }
+            Sheet { lines: page_lines(p), height: p.height, letters, hidden, unknown: p.unknown, guessed: p.guessed, ghosts: p.ghosts, picture: p.picture, scan: p.scan, unseen: unseen_in(p), trouble: "" }
+        },
+        .Err(e) => Sheet { lines: [], height: 0.0, letters: 0, hidden: 0, unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, unseen: [], trouble: pdf.format_pdf_error(e) },
+    }
+    r.sheets[i] = .Some(s.clone())
+    s
+}
+
+/// The text nobody would see, in the order in which the page draws it.
+priv fn unseen_in(p: Page) -> Vec<Unseen> {
+    let out: Vec<Unseen> = []
+    let text = p.text.view_of()
+    let cur = std.bytes.Bytes.new()
+    let (why, end, y) = (Hidden.No, 0.0f64, 0.0f64)
+    for g in p.glyphs {
+        let turn = g.angle.to_f64() / 57.29577951308232
+        let (gx, gy) = turned(g, std.f64.cos(turn), std.f64.sin(turn))
+        if g.blank { if !cur.is_empty() && cur.byte(cur.len() - 1) != ' ' { cur.push_byte(' ') }; continue }
+        if !(g.hidden == why) {
+            if !(why is .No) && !cur.is_empty() { out.push(Unseen { why, text: one_line(std.text.from_utf8_lossy(cur.view_of())) }) }
+            cur.clear()
+            why = g.hidden
+        }
+        if g.hidden is .No { continue }
+        if !cur.is_empty() && cur.byte(cur.len() - 1) != ' ' && (std.f64.abs(gy - y) > 0.3 * g.size || gx - end > WORD_GAP * g.size || gx < end - 2.0 * g.size) { cur.push_byte(' ') }
+        cur.push_bytes(text[g.at..g.at + g.len])
+        end = gx + g.width
+        y = gy
+    }
+    if !(why is .No) && !cur.is_empty() { out.push(Unseen { why, text: one_line(std.text.from_utf8_lossy(cur.view_of())) }) }
+    out
+}
+
+/// A page as text for reading, and what was left out of it.
+pub struct Prose { pub parts: Vec<Paragraph>, pub left_out: Vec<Line> }
+
+/// `raw` keeps the headers and footers that other pages repeat.
+pub fn prose(mut r: Reader, i: u64, raw: bool) -> Prose requires i < r.pages.len() {
+    let s = sheet(mut r, i)
+    let near: Vec<Vec<Line>> = []
+    let some: Vec<Line> = s.lines.clone()
+    let from = if i > 2 { i - 2 } else { 0 }
+    for k in from..std.num.min(r.pages.len(), i + 3) {
+        if k == i { continue }
+        let other = sheet(mut r, k).lines
+        for l in other { some.push(l.clone()) }
+        near.push(other)
+    }
+    let body = body_size(some)
+    let left_out: Vec<Line> = []
+    let lines: Vec<Line> = []
+    let again = repeated(s.lines, s.height, near)
+    for k in 0..s.lines.len() {
+        if again[k] && !raw { left_out.push(s.lines[k].clone()) } else { lines.push(s.lines[k].clone()) }
+    }
+    Prose { parts: paragraphs(lines, body), left_out }
+}
+
+/// About how many tokens a language model needs for this text, in the measure of one common
+/// tokenizer (o200k). Other models differ, so this is a guess.
+pub fn guess_tokens(s: str) -> u64 {
+    // In twentieths, fitted to pages in English, German and Latin, tables, code and formulas.
+    let sum: u64 = 0
+    let (letters, digits) = (0u64, 0u64)
+    for c in std.bytes.of_str(s) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            if letters == 0 { sum += 18 } else if letters % 6 == 0 { sum += 27 }
+            letters += 1
+            digits = 0
+            continue
+        }
+        letters = 0
+        if c >= '0' && c <= '9' { if digits % 3 == 0 { sum += 26 }; digits += 1; continue }
+        digits = 0
+        if c == '\n' { sum += 30 }
+        else if c >= 0xE3 { sum += 20 }
+        else if c >= 0xC0 { sum += 30 }
+        else if c < 0x80 && c > ' ' { sum += 12 }
+    }
+    (sum + 19) / 20
+}

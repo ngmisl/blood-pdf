@@ -1,0 +1,177 @@
+/// Looking things up in the file: dictionaries, numbers, names and streams.
+/// Blood's own `pdf` package parses the file, this only asks it questions.
+namespace blood_pdf
+
+/// The most bytes one stream may unpack to. A small file can claim a huge one.
+priv const MAX_STREAM: u64 = 67_108_864
+
+priv fn unsupported(what: str) -> pdf.Error { .Unsupported { what: what.clone() } }
+
+/// The value of `key`, with references followed. `.None` when it is missing or null.
+priv fn entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(raw) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key) else { return .None }
+    let id = pdf.resolve_obj(data, mut doc, raw)?
+    if pdf.arena_get(doc.arena, id) is .Null { return .None }
+    .Some(id)
+}
+
+priv fn span_bytes(data: [u8], doc: pdf.Doc, s: pdf.ByteSpan) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), s)
+    out
+}
+
+priv fn is_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, name: [u8]) -> bool {
+    pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, name)
+}
+
+priv fn name_of(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    match pdf.arena_get(doc.arena, id) {
+        .Name(s) => std.text.from_utf8_lossy(span_bytes(data, doc, s)),
+        _ => "",
+    }
+}
+
+priv fn name_entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> str fails { pdf.Error } {
+    match entry(data, mut doc, dict, key)? {
+        .Some(id) => name_of(data, doc, id),
+        .None => "",
+    }
+}
+
+/// A decimal number as PDF writes it: `-12`, `.5`, `4.`. Anything else is 0.
+priv fn decimal(s: [u8]) -> f64 {
+    let whole: f64 = 0.0
+    let part: f64 = 0.0
+    let scale: f64 = 1.0
+    let minus = false
+    let after = false
+    for c in s {
+        if c == '-' { minus = true } else if c == '.' { after = true } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f64()
+            if after {
+                if scale < 1.0e15 { scale *= 10.0; part = part * 10.0 + d }
+            } else { whole = whole * 10.0 + d }
+        }
+    }
+    let v = whole + part / scale
+    if minus { 0.0 - v } else { v }
+}
+
+priv fn number(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Option<f64> {
+    match pdf.arena_get(doc.arena, id) {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(s) => .Some(decimal(span_bytes(data, doc, s))),
+        _ => .None,
+    }
+}
+
+priv fn number_entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8], or: f64) -> f64 fails { pdf.Error } {
+    match entry(data, mut doc, dict, key)? {
+        .Some(id) => number(data, doc, id) ?? or,
+        .None => or,
+    }
+}
+
+/// The items of an array, each with references followed. Empty when it is no array.
+priv fn items(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let out: Vec<pdf.ObjId> = []
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else { return out }
+    for i in 0..len.to_u64() {
+        let raw = doc.arena.items()[start.to_u64() + i]
+        out.push(pdf.resolve_obj(data, mut doc, raw)?)
+    }
+    out
+}
+
+priv fn numbers(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<f64> fails { pdf.Error } {
+    let out: Vec<f64> = []
+    for x in items(data, mut doc, id)? { out.push(number(data, doc, x) ?? 0.0) }
+    out
+}
+
+/// Text outside the pages, such as titles: UTF-16 or UTF-8 with a mark, else close to Latin-1.
+priv fn text_string(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    let .Str(s) = pdf.arena_get(doc.arena, id) else { return "" }
+    let raw = span_bytes(data, doc, s)
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    if n >= 2 && raw.byte(0) == 254 && raw.byte(1) == 255 { push_utf16(mut out, raw.view_of()[2..], false) }
+    else if n >= 2 && raw.byte(0) == 255 && raw.byte(1) == 254 { push_utf16(mut out, raw.view_of()[2..], true) }
+    else if n >= 3 && raw.byte(0) == 239 && raw.byte(1) == 187 && raw.byte(2) == 191 { out.push_bytes(raw.view_of()[3..]) }
+    else {
+        for c in raw.view_of() {
+            let cp = WIN_ANSI[c.to_u64()].to_u32()
+            if cp != 0 { let _ = out.push_scalar(cp) } else if c == '\n' || c == '\r' || c == '\t' { out.push_byte(' ') }
+        }
+    }
+    one_line(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn push_utf16(mut out: std.bytes.Bytes, s: [u8], little: bool) {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let u = unit16(s, i, little)
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < s.len() {
+            let v = unit16(s, i, little)
+            if v >= 0xDC00 && v < 0xE000 {
+                i += 2
+                let _ = out.push_scalar(0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00))
+                continue
+            }
+        }
+        if u != 0 { let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u }) }
+    }
+}
+
+priv fn unit16(s: [u8], i: u64, little: bool) -> u32 {
+    if little { (s[i + 1].to_u32() << 8) | s[i].to_u32() } else { (s[i].to_u32() << 8) | s[i + 1].to_u32() }
+}
+
+/// Runs of blanks and line ends become one blank.
+priv fn one_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in std.bytes.of_str(s) {
+        if c <= ' ' {
+            if out.len() > 0 && out.byte(out.len() - 1) != ' ' { out.push_byte(' ') }
+        } else { out.push_byte(c) }
+    }
+    if out.len() > 0 && out.byte(out.len() - 1) == ' ' { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The unpacked bytes of a stream. Fails for picture formats, which hold no text.
+priv fn stream_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { fail unsupported("a stream that is not one") }
+    if data_start > data.len() || data_len > data.len() - data_start { fail .UnexpectedEof { at: data_start } }
+    let raw = data[data_start..data_start + data_len]
+    let filters: Vec<str> = []
+    if entry(data, mut doc, dict, "Filter")? is .Some(f) {
+        let one = name_of(data, doc, f)
+        if !one.is_empty() { filters.push(one) } else {
+            for x in items(data, mut doc, f)? { filters.push(name_of(data, doc, x)) }
+        }
+    }
+    if filters.len() > 8 { fail .LimitExceeded { what: "stream filters" } }
+    if entry(data, mut doc, dict, "DecodeParms")? is .Some(_) {
+        // Only the package undoes predictors, which content streams hardly ever use.
+        let whole = try pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, MAX_STREAM)
+        match move whole {
+            .Ok(v) => return v,
+            .Err(_) => {},
+        }
+    }
+    let cur: Vec<u8> = []
+    let first = true
+    for f in filters {
+        cur = unpack(f, if first { raw } else { cur.view_of() })?
+        first = false
+    }
+    if first {
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        b.push_bytes(raw)
+        return b.into_vec()
+    }
+    cur
+}

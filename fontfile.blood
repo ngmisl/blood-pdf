@@ -1,0 +1,274 @@
+/// What an embedded font says about its own letters, for PDFs that do not say it.
+/// Every read is bounded: a font is as untrusted as the rest of the file.
+namespace blood_pdf
+
+priv fn be8(s: [u8], i: u64) -> u64 { if i < s.len() { s[i].to_u64() } else { 0 } }
+priv fn be16(s: [u8], i: u64) -> u64 { be8(s, i) * 256 + be8(s, i + 1) }
+priv fn be32(s: [u8], i: u64) -> u64 { be16(s, i) * 65536 + be16(s, i + 2) }
+
+priv const MAX_GLYPHS: u64 = 65536
+priv const MAX_PAIRS: u64 = 400_000
+
+/// Where a table lies in a TrueType or OpenType font, as start and end.
+priv fn font_table(s: [u8], tag: [u8]) -> Option<(u64, u64)> {
+    for i in 0..be16(s, 4) {
+        let at = 12 + 16 * i
+        if at + 16 > s.len() { break }
+        if std.bytes.eq(s[at..at + 4], tag) {
+            let from = be32(s, at + 8)
+            if from >= s.len() { return .None }
+            return .Some((from, std.num.min<u64>(from + be32(s, at + 12), s.len())))
+        }
+    }
+    .None
+}
+
+/// Calls for every code and glyph of one `cmap` subtable.
+priv fn subtable_pairs(s: [u8], at: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let format = be16(s, at)
+    if format == 0 {
+        for c in 0..256 { let g = be8(s, at + 6 + c); if g != 0 { out.push((c.to_u32(), g.to_u32())) } }
+    } else if format == 4 {
+        let segs = be16(s, at + 6) / 2
+        for k in 0..segs {
+            let end = be16(s, at + 14 + 2 * k)
+            let start = be16(s, at + 16 + 2 * segs + 2 * k)
+            let delta = be16(s, at + 16 + 4 * segs + 2 * k)
+            let slot = at + 16 + 6 * segs + 2 * k
+            let far = be16(s, slot)
+            if start > end || out.len() > MAX_PAIRS { continue }
+            for c in start..=end {
+                if c == 0xFFFF { break }
+                let g = if far == 0 { (c + delta) % 65536 } else {
+                    let raw = be16(s, slot + far + 2 * (c - start))
+                    if raw == 0 { 0 } else { (raw + delta) % 65536 }
+                }
+                if g != 0 { out.push((c.to_u32(), g.to_u32())) }
+            }
+        }
+    } else if format == 6 {
+        let first = be16(s, at + 6)
+        for k in 0..be16(s, at + 8) { let g = be16(s, at + 10 + 2 * k); if g != 0 { out.push(((first + k).to_u32(), g.to_u32())) } }
+    } else if format == 12 {
+        for k in 0..std.num.min<u64>(be32(s, at + 12), 100_000) {
+            let row = at + 16 + 12 * k
+            if row + 12 > s.len() || out.len() > MAX_PAIRS { break }
+            let start = be32(s, row)
+            let end = std.num.min<u64>(be32(s, row + 4), start + MAX_GLYPHS)
+            if start > end { continue }
+            for c in start..=end { out.push((c.to_u32(), (be32(s, row + 8) + c - start).to_u32())) }
+        }
+    }
+    out
+}
+
+priv fn cmap_subtable(s: [u8], platform: u64, encoding: u64) -> Option<u64> {
+    let .Some((from, _)) = font_table(s, "cmap") else { return .None }
+    for i in 0..be16(s, from + 2) {
+        let row = from + 4 + 8 * i
+        if row + 8 > s.len() { break }
+        if be16(s, row) == platform && be16(s, row + 2) == encoding { return .Some(from + be32(s, row + 4)) }
+    }
+    .None
+}
+
+/// The text of each glyph number of a TrueType font, from its Unicode table or its names.
+priv fn glyph_table(s: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    // Platform and encoding, best first: whole Unicode before its first 65,536 codes.
+    let order: [u64; 8] = [310, 4, 6, 301, 3, 2, 1, 0]
+    for pe in order {
+        let .Some(at) = cmap_subtable(s, pe / 100, pe % 100) else { continue }
+        for (code, glyph) in subtable_pairs(s, at) { put_glyph(mut out, glyph.to_u64(), code) }
+        if !out.is_empty() { return out }
+    }
+    let .Some((post, end)) = font_table(s, "post") else { return out }
+    if be32(s, post) != 0x20000 { return out }
+    let known = MAC_NAMES.split("\n")
+    let own: Vec<str> = []
+    let n = be16(s, post + 32)
+    let at = post + 34 + 2 * n
+    while at < end && own.len() < MAX_GLYPHS {
+        let len = be8(s, at)
+        if at + 1 + len > end { break }
+        own.push(std.text.from_utf8_lossy(s[at + 1..at + 1 + len]))
+        at += 1 + len
+    }
+    for g in 0..n {
+        let k = be16(s, post + 34 + 2 * g)
+        out.push(if k < 258 { if k < known.len() { glyph_text(known[k]) } else { "" } }
+            else if k - 258 < own.len() { glyph_text(own[k - 258]) } else { "" })
+    }
+    out
+}
+
+priv fn put_glyph(mut out: Vec<str>, glyph: u64, code: u32) {
+    if glyph >= MAX_GLYPHS { return }
+    while out.len() <= glyph { out.push("") }
+    if out[glyph].is_empty() {
+        let b = std.bytes.Bytes.new()
+        push_letter(mut b, code)
+        out[glyph] = std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+/// The 256 letters of a TrueType font that comes without an encoding.
+priv fn truetype_letters(s: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.filled(256, "")
+    let glyphs = glyph_table(s)
+    let mac = false
+    let table = cmap_subtable(s, 3, 0)
+    if table is .None { table = cmap_subtable(s, 1, 0); mac = true }
+    let .Some(at) = table else { return out }
+    for (code, glyph) in subtable_pairs(s, at) {
+        let c = code.to_u64() & 0xFF
+        if code > 0xFF && (code < 0xF000 || code > 0xF0FF) { continue }
+        if glyph.to_u64() < glyphs.len() && !glyphs[glyph.to_u64()].is_empty() { out[c] = glyphs[glyph.to_u64()].clone() }
+        else if mac && MAC_ROMAN[c] != 0 { out[c] = letter(MAC_ROMAN[c].to_u32()) }
+    }
+    out
+}
+
+priv fn letter(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    push_letter(mut b, cp)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Item `i` of a CFF index as start and end.
+priv fn index_item(s: [u8], at: u64, i: u64) -> (u64, u64) {
+    let n = be16(s, at)
+    let w = be8(s, at + 2)
+    if i >= n || w == 0 || w > 4 { return (0, 0) }
+    let base = at + 2 + (n + 1) * w
+    let from = base + be_wide(s, at + 3 + i * w, w)
+    let to = base + be_wide(s, at + 3 + (i + 1) * w, w)
+    if from > to || to > s.len() { (0, 0) } else { (from, to) }
+}
+
+priv fn be_wide(s: [u8], at: u64, w: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..w { v = v * 256 + be8(s, at + k) }
+    v
+}
+
+priv fn index_end(s: [u8], at: u64) -> u64 {
+    let n = be16(s, at)
+    if n == 0 { return at + 2 }
+    let w = be8(s, at + 2)
+    at + 2 + (n + 1) * w + be_wide(s, at + 3 + n * w, w)
+}
+
+/// The whole-number operands of a CFF dictionary: charset, encoding and glyph offsets.
+priv fn cff_offsets(s: [u8], from: u64, to: u64) -> (u64, u64, u64, bool) {
+    let charset: u64 = 0
+    let encoding: u64 = 0
+    let glyphs: u64 = 0
+    let cid = false
+    let last: i64 = 0
+    let i = from
+    while i < to {
+        let b = be8(s, i)
+        i += 1
+        if b <= 21 {
+            let op = if b == 12 { i += 1; 1200 + be8(s, i - 1) } else { b }
+            let v = if last > 0 { last.to_u64() } else { 0 }
+            if op == 15 { charset = v } else if op == 16 { encoding = v } else if op == 17 { glyphs = v } else if op == 1230 { cid = true }
+        } else if b == 28 { last = be16(s, i).to_u16().to_i16().to_i64(); i += 2 }
+        else if b == 29 { last = be32(s, i).to_u32().to_i32().to_i64(); i += 4 }
+        else if b == 30 { while i < to && (be8(s, i) & 15) != 15 && be8(s, i) < 240 { i += 1 }; i += 1 }
+        else if b >= 32 && b <= 246 { last = b.to_i64() - 139 }
+        else if b >= 247 && b <= 250 { last = (b.to_i64() - 247) * 256 + be8(s, i).to_i64() + 108; i += 1 }
+        else if b >= 251 && b <= 254 { last = 0 - (b.to_i64() - 251) * 256 - be8(s, i).to_i64() - 108; i += 1 }
+    }
+    (charset, encoding, glyphs, cid)
+}
+
+/// The 256 letters of a compact (CFF) font.
+priv fn cff_letters(whole: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.filled(256, "")
+    let s = whole
+    if whole.len() > 4 && std.bytes.eq(whole[..4], "OTTO") {
+        let .Some((from, to)) = font_table(whole, "CFF ") else { return out }
+        s = whole[from..to]
+    }
+    let tops = index_end(s, be8(s, 2))
+    let strings = index_end(s, tops)
+    let (from, to) = index_item(s, tops, 0)
+    let (charset, encoding, glyphs, cid) = cff_offsets(s, from, to)
+    if cid || glyphs == 0 { return out }
+    let n = be16(s, glyphs)
+    // Which name each glyph has.
+    let sids: Vec<u64> = [0]
+    if charset <= 2 { for g in 1..std.num.max<u64>(n, 1) { sids.push(g) } }
+    else {
+        let format = be8(s, charset)
+        let i = charset + 1
+        while sids.len() < n && i < s.len() {
+            let first = be16(s, i)
+            if format == 0 { sids.push(first); i += 2; continue }
+            let more = if format == 1 { be8(s, i + 2) } else { be16(s, i + 2) }
+            i += if format == 1 { 3 } else { 4 }
+            for k in 0..=more { if sids.len() < n { sids.push(first + k) } }
+        }
+    }
+    let known = CFF_NAMES.split("\n")
+    if encoding <= 1 {
+        for c in 0..256 { if encoding == 0 && STANDARD[c] != 0 { out[c] = letter(STANDARD[c].to_u32()) } }
+        return out
+    }
+    let format = be8(s, encoding)
+    let count = be8(s, encoding + 1)
+    let i = encoding + 2
+    let g: u64 = 1
+    for _ in 0..count {
+        let first = be8(s, i)
+        let more = if format % 128 == 0 { 0 } else { be8(s, i + 1) }
+        i += if format % 128 == 0 { 1 } else { 2 }
+        for k in 0..=more {
+            if g < sids.len() && first + k < 256 { out[first + k] = cff_name(s, strings, known, sids[g]) }
+            g += 1
+        }
+    }
+    if format >= 128 {
+        for k in 0..be8(s, i) { out[be8(s, i + 1 + 3 * k)] = cff_name(s, strings, known, be16(s, i + 2 + 3 * k)) }
+    }
+    out
+}
+
+priv fn cff_name(s: [u8], strings: u64, known: [str], sid: u64) -> str {
+    if sid < known.len() { return glyph_text(known[sid]) }
+    let (from, to) = index_item(s, strings, sid - known.len())
+    glyph_text(std.text.from_utf8_lossy(s[from..to]))
+}
+
+/// The 256 letters of a Type 1 font, whose encoding stands in its readable first part.
+priv fn type1_letters(s: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.filled(256, "")
+    let end = std.bytes.find(s, 0, s.len(), b"eexec")
+    let at = std.bytes.find(s, 0, end, b"/Encoding")
+    if at >= end { return out }
+    at += 9
+    let pool = std.bytes.Bytes.new()
+    let (a, b, any) = (Tok { kind: .End, from: 0, to: 0 }, Tok { kind: .End, from: 0, to: 0 }, false)
+    while at < end {
+        let t = next_tok(s[..end], mut at, mut pool)
+        if t.kind is .End { break }
+        if t.kind is .Word {
+            let w = s[t.from..t.to]
+            if std.bytes.eq(w, "StandardEncoding") {
+                for c in 0..256 { if STANDARD[c] != 0 { out[c] = letter(STANDARD[c].to_u32()) } }
+                break
+            }
+            if std.bytes.eq(w, "put") && a.kind is .Num && b.kind is .Name && a.num >= 0.0 && a.num < 256.0 {
+                out[a.num.to_u64()] = glyph_text(std.text.from_utf8_lossy(s[b.from..b.to]))
+                any = true
+            }
+            if std.bytes.eq(w, "readonly") || (any && std.bytes.eq(w, "def")) { break }
+        }
+        a = b
+        b = t
+    }
+    out
+}

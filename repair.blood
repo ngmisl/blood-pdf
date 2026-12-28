@@ -1,0 +1,176 @@
+/// A file whose table of contents is broken or cut off can still hold all its objects. Finds them
+/// by their "7 0 obj" and writes a new table behind the file, as PDF viewers do in memory.
+namespace blood_pdf
+
+@derive(Copy)
+priv struct Found { num: u64, gen: u64, at: u64 }
+
+priv const MAX_OBJECTS: u64 = 4_000_000
+
+/// The parsed file and its bytes, which are longer than before if the file had to be repaired.
+pub struct Opened { pub data: Vec<u8>, pub doc: pdf.Doc, pub pages: Vec<pdf.PageInfo>, pub repaired: bool }
+
+pub fn open_pdf(move data: Vec<u8>) -> Opened fails { pdf.Error } {
+    let first = try whole(data)
+    match move first {
+        .Ok(x) => { let (doc, pages) = move x; Opened { data, doc: move doc, pages: move pages, repaired: false } },
+        .Err(e) => {
+            // Encrypted or no PDF at all: a new table would not help.
+            if e is .Unsupported { .. } || std.bytes.find(data, 0, data.len(), "obj") >= data.len() { fail e }
+            let second = try repaired(data)
+            match move second { .Ok(x) => x, .Err(_) => fail e }
+        },
+    }
+}
+
+priv fn whole(data: [u8]) -> (pdf.Doc, Vec<pdf.PageInfo>) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    if pages.is_empty() { fail unsupported("a file without pages") }
+    (move doc, move pages)
+}
+
+priv fn repaired(data: [u8]) -> Opened fails { pdf.Error } {
+    let plain = with_table(data, find_objects(data))?
+    // Newer files keep most objects packed in streams. They come out as plain objects.
+    let doc = pdf.parse_doc(plain.view_of())?
+    let more = std.bytes.Bytes.new()
+    for f in find_objects(data) {
+        let r = try packed(plain.view_of(), mut doc, f.num, mut more)
+        if r is .Err(_) { continue }
+        if more.len() > MAX_STREAM { break }
+    }
+    if more.len() > 0 {
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(data)
+        all.push_byte('\n')
+        all.push_bytes(more.view_of())
+        // What stands in the file itself wins over what was packed.
+        let bytes = all.view_of()
+        let (own, extra) = (find_objects(data), find_objects(bytes))
+        let list: Vec<Found> = []
+        for f in extra { if f.at >= data.len() { list.push(f) } }
+        for f in own { list.push(f) }
+        plain = with_table(bytes, list)?
+    }
+    let (doc2, pages) = whole(plain.view_of())?
+    Opened { data: plain.into_vec(), doc: move doc2, pages: move pages, repaired: true }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Every "7 0 obj" in the file.
+priv fn find_objects(data: [u8]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let at: u64 = 0
+    while at < data.len() && out.len() < MAX_OBJECTS {
+        let hit = std.bytes.find(data, at, data.len(), "obj")
+        if hit >= data.len() { break }
+        at = hit + 3
+        if hit > 2 && data[hit - 1] == 'd' { continue }
+        let i = hit
+        let (ok_gen, gen) = number_before(data, mut i)
+        let (ok_num, num) = number_before(data, mut i)
+        if ok_gen && ok_num && num > 0 && num <= MAX_OBJECTS && gen < 65536 { out.push(Found { num, gen, at: i }) }
+    }
+    out
+}
+
+/// The number that ends before `i`, blanks aside. Moves `i` to where it starts.
+priv fn number_before(data: [u8], mut i: u64) -> (bool, u64) {
+    let blanks: u64 = 0
+    while i > 0 && data[i - 1] <= ' ' && blanks < 20 { i -= 1; blanks += 1 }
+    let end = i
+    while i > 0 && end - i < 10 && is_digit(data[i - 1]) { i -= 1 }
+    let n: u64 = 0
+    for k in i..end { n = 10 * n + (data[k] - '0').to_u64() }
+    (end > i, n)
+}
+
+/// "7 0 R" behind the last `word` in the file.
+priv fn last_ref(data: [u8], word: [u8]) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let at: u64 = 0
+    while at < data.len() {
+        let hit = std.bytes.find(data, at, data.len(), word)
+        if hit >= data.len() { break }
+        at = hit + word.len()
+        let i = at
+        let nums = [0u64, 0u64]
+        let ok = true
+        for k in 0..2 {
+            while i < data.len() && data[i] <= ' ' { i += 1 }
+            let from = i
+            while i < data.len() && i - from < 10 && is_digit(data[i]) { nums[k] = 10 * nums[k] + (data[i] - '0').to_u64(); i += 1 }
+            if i == from { ok = false }
+        }
+        while i < data.len() && data[i] <= ' ' { i += 1 }
+        if ok && i < data.len() && data[i] == 'R' { best = .Some((nums[0], nums[1])) }
+    }
+    best
+}
+
+/// The file with a new table behind it. Of two objects with one number the later one counts.
+priv fn with_table(data: [u8], found: [Found]) -> std.bytes.Bytes fails { pdf.Error } {
+    let top: u64 = 0
+    for f in found { top = std.num.max(top, f.num) }
+    let places: Vec<Found> = Vec.filled(top + 1, Found { num: 0, gen: 0, at: 0 })
+    for f in found { places[f.num] = f }
+    let root = last_ref(data, "/Root")
+    if root is .None {
+        for f in found {
+            let head = data[f.at..std.num.min(data.len(), f.at + 2000)]
+            let own = head[..std.bytes.find(head, 0, head.len(), "endobj")]
+            if std.bytes.find(own, 0, own.len(), "/Catalog") < own.len() { root = .Some((f.num, f.gen)) }
+        }
+    }
+    let .Some((num, gen)) = root else { fail unsupported("a file without a catalog") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    let start = out.len() + 1
+    out.push_str("\nxref\n0 ${top + 1}\n0000000000 65535 f \n")
+    for i in 1..top + 1 {
+        if places[i].num == 0 { out.push_str("0000000000 65535 f \n") }
+        else { out.push_str("${padded(places[i].at, 10)} ${padded(places[i].gen, 5)} n \n") }
+    }
+    let info = if last_ref(data, "/Info") is .Some((n, g)) { " /Info $n $g R" } else { "" }
+    let locked = if last_ref(data, "/Encrypt") is .Some((n, g)) { " /Encrypt $n $g R" } else { "" }
+    out.push_str("trailer\n<< /Size ${top + 1} /Root $num $gen R$info$locked >>\nstartxref\n$start\n%%EOF\n")
+    out
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// If object `num` is a stream with packed objects, writes them out as plain ones.
+priv fn packed(data: [u8], mut doc: pdf.Doc, num: u64, mut out: std.bytes.Bytes) fails { pdf.Error } {
+    let id = pdf.get_obj(data, mut doc, num.to_u32())?
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, id) else { return }
+    if name_entry(data, mut doc, dict, "Type")? != "ObjStm" { return }
+    let count = number_entry(data, mut doc, dict, "N", 0.0)?.to_u64()
+    let first = number_entry(data, mut doc, dict, "First", 0.0)?.to_u64()
+    let body = stream_bytes(data, mut doc, id)?
+    if first > body.len() { return }
+    let heads: Vec<u64> = []
+    let n: u64 = 0
+    let open = false
+    for c in body.view_of()[..first] {
+        if is_digit(c) { n = if n < 1_000_000_000 { 10 * n + (c - '0').to_u64() } else { n }; open = true }
+        else if open { heads.push(n); n = 0; open = false }
+    }
+    if open { heads.push(n) }
+    let k: u64 = 0
+    while 2 * k + 1 < heads.len() && k < count {
+        let from = first + heads[2 * k + 1]
+        let to = if 2 * k + 3 < heads.len() { first + heads[2 * k + 3] } else { body.len() }
+        if from <= to && to <= body.len() {
+            out.push_str("${heads[2 * k]} 0 obj\n")
+            out.push_bytes(body.view_of()[from..to])
+            out.push_str("\nendobj\n")
+        }
+        k += 1
+    }
+}

@@ -1,0 +1,110 @@
+/// The file's own contents: its bookmarks, with the pages they lead to.
+namespace blood_pdf
+
+/// Page 0 when the file does not say.
+pub struct Entry { pub title: str, pub level: u64, pub page: u64 }
+
+priv const MAX_ENTRIES: u64 = 20_000
+
+pub fn outline(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo]) -> Vec<Entry> fails { pdf.Error } {
+    let out: Vec<Entry> = []
+    let .Some((num, _)) = doc.root_ref else { return out }
+    let root = pdf.get_obj(data, mut doc, num)?
+    let .Some(top) = entry(data, mut doc, root, "Outlines")? else { return out }
+    let .Some(first) = entry(data, mut doc, top, "First")? else { return out }
+    let seen: Vec<pdf.ObjId> = []
+    branch(data, mut doc, root, pages, first, 0, mut seen, mut out)?
+    out
+}
+
+priv fn branch(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, pages: [pdf.PageInfo], first: pdf.ObjId, level: u64, mut seen: Vec<pdf.ObjId>, mut out: Vec<Entry>) fails { pdf.Error } {
+    let at = first
+    while out.len() < MAX_ENTRIES && level < 32 {
+        // A damaged file may lead round in circles.
+        if seen.contains(at) { return }
+        seen.push(at)
+        let title = if entry(data, mut doc, at, "Title")? is .Some(t) { text_string(data, doc, t) } else { "" }
+        let page = try target_page(data, mut doc, root, pages, at)
+        if !title.is_empty() { out.push(Entry { title, level, page: if page is .Ok(n) { n } else { 0 } }) }
+        if entry(data, mut doc, at, "First")? is .Some(child) { branch(data, mut doc, root, pages, child, level + 1, mut seen, mut out)? }
+        let .Some(next) = entry(data, mut doc, at, "Next")? else { return }
+        at = next
+    }
+}
+
+priv fn target_page(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, pages: [pdf.PageInfo], item: pdf.ObjId) -> u64 fails { pdf.Error } {
+    let to = entry(data, mut doc, item, "Dest")?
+    if to is .None {
+        let .Some(action) = entry(data, mut doc, item, "A")? else { return 0 }
+        if name_entry(data, mut doc, action, "S")? != "GoTo" { return 0 }
+        to = entry(data, mut doc, action, "D")?
+    }
+    let .Some(d) = to else { return 0 }
+    // Usually only a name, with the place in a list of the catalog.
+    for _ in 0..4 {
+        match pdf.arena_get(doc.arena, d) {
+            .Array { start, len } => {
+                if len == 0 { return 0 }
+                let raw = doc.arena.items()[start.to_u64()]
+                match pdf.arena_get(doc.arena, raw) {
+                    .Ref { num, .. } => { for i in 0..pages.len() { if pages[i].obj_num == num { return i + 1 } } },
+                    .Int(n) => if n >= 0 && n.to_u64() < pages.len() { return n.to_u64() + 1 },
+                    _ => {},
+                }
+                return 0
+            },
+            .Dict { .. } => { let .Some(x) = entry(data, mut doc, d, "D")? else { return 0 }; d = x },
+            .Name(s) | .Str(s) => {
+                let key = span_bytes(data, doc, s)
+                let .Some(x) = named_place(data, mut doc, root, key.view_of())? else { return 0 }
+                d = x
+            },
+            _ => return 0,
+        }
+    }
+    0
+}
+
+priv fn named_place(data: [u8], mut doc: pdf.Doc, root: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { pdf.Error } {
+    if entry(data, mut doc, root, "Dests")? is .Some(old) { if entry(data, mut doc, old, key)? is .Some(x) { return .Some(x) } }
+    let .Some(names) = entry(data, mut doc, root, "Names")? else { return .None }
+    let .Some(node) = entry(data, mut doc, names, "Dests")? else { return .None }
+    // A sorted tree. Limits say which branch holds the name.
+    for _ in 0..32 {
+        if entry(data, mut doc, node, "Names")? is .Some(list) {
+            let all = items(data, mut doc, list)?
+            let i: u64 = 0
+            while i + 1 < all.len() {
+                if pdf.arena_get(doc.arena, all[i]) is .Str(s) && std.bytes.eq(span_bytes(data, doc, s).view_of(), key) { return .Some(all[i + 1]) }
+                i += 2
+            }
+            return .None
+        }
+        let .Some(kids) = entry(data, mut doc, node, "Kids")? else { return .None }
+        let next: Option<pdf.ObjId> = .None
+        for k in items(data, mut doc, kids)? {
+            let .Some(limits) = entry(data, mut doc, k, "Limits")? else { continue }
+            let ends = items(data, mut doc, limits)?
+            if ends.len() < 2 { continue }
+            if pdf.arena_get(doc.arena, ends[0]) is .Str(a) && pdf.arena_get(doc.arena, ends[1]) is .Str(b) {
+                if !before(key, span_bytes(data, doc, a).view_of()) && !before(span_bytes(data, doc, b).view_of(), key) { next = .Some(k); break }
+            }
+        }
+        let .Some(x) = next else { return .None }
+        node = x
+    }
+    .None
+}
+
+priv fn before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// The title that the file gives itself, if any.
+pub fn file_title(data: [u8], mut doc: pdf.Doc) -> str fails { pdf.Error } {
+    let .Some((num, _)) = doc.info_ref else { return "" }
+    let info = pdf.get_obj(data, mut doc, num)?
+    let .Some(t) = entry(data, mut doc, info, "Title")? else { return "" }
+    text_string(data, doc, t)
+}

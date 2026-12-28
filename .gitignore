@@ -1,0 +1,8 @@
+.blood/
+*.o
+/blood_pdf
+__pycache__/
+*.pdf
+
+# Blood writes it anew for its latest release.
+/package.lock
