@@ -53,9 +53,24 @@ priv fn from_cmyk(c: f64, m: f64, y: f64, k: f64) -> Ink {
     Ink { r: (1.0 - c) * (1.0 - k), g: (1.0 - m) * (1.0 - k), b: (1.0 - y) * (1.0 - k), known: true }
 }
 
-/// Close enough that nobody would notice the letters.
+/// Close enough that nobody would notice the letters. The same step in the numbers is much easier
+/// to see between dark colours than between light ones, so the contrast has to be low as well.
 priv fn same_ink(a: Ink, b: Ink) -> bool {
-    a.known && b.known && std.f64.abs(a.r - b.r) < 0.1 && std.f64.abs(a.g - b.g) < 0.1 && std.f64.abs(a.b - b.b) < 0.1
+    a.known && b.known && std.f64.abs(a.r - b.r) < 0.1 && std.f64.abs(a.g - b.g) < 0.1 && std.f64.abs(a.b - b.b) < 0.1 && contrast(a, b) < 1.25
+}
+
+/// The contrast ratio of WCAG: 1 for equal brightness, 21 for black on white.
+priv fn contrast(a: Ink, b: Ink) -> f64 {
+    let (x, y) = (brightness(a) + 0.05, brightness(b) + 0.05)
+    std.f64.max(x, y) / std.f64.min(x, y)
+}
+
+priv fn brightness(c: Ink) -> f64 { 0.2126 * light(c.r) + 0.7152 * light(c.g) + 0.0722 * light(c.b) }
+
+/// How much light a part of an sRGB colour gives.
+priv fn light(v: f64) -> f64 {
+    let x = std.f64.clamp(v, 0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
 }
 
 @derive(Copy)
@@ -86,25 +101,110 @@ priv fn cell_range(lo: f64, hi: f64, step: f64, n: u64) -> (u64, u64) {
     (std.num.min<u64>(from, n), std.num.min<u64>(to, n))
 }
 
+/// A thin bar underlines or strikes out, it hides nothing.
+priv const THIN: f64 = 3.0
+
+priv fn is_thin(r: Area) -> bool { r.x1 - r.x0 < THIN || r.y1 - r.y0 < THIN }
+
+/// Takes `cost` from what may still be painted. False once it is used up.
+priv fn afford(mut c: Canvas, cost: u64) -> bool {
+    if cost >= c.left { c.left = 0; return false }
+    c.left -= cost
+    true
+}
+
 /// Paints a box. What only dims or tints the page changes the colour to "not known",
 /// but does not count as covering what is below.
 priv fn paint(mut c: Canvas, r: Area, ink: Ink, covers: bool, picture: bool, order: u64) {
-    if is_nothing(r) || c.left == 0 { return }
-    let (x0, x1) = cell_range(r.x0, r.x1, c.step, c.across)
+    if is_nothing(r) { return }
     let (y0, y1) = cell_range(r.y0, r.y1, c.step, c.down)
-    if x1 <= x0 || y1 <= y0 { return }
-    // A thin bar underlines or strikes out, it hides nothing.
-    let hides = covers && r.x1 - r.x0 >= 3.0 && r.y1 - r.y0 >= 3.0
-    let cost = (x1 - x0) * (y1 - y0)
-    if cost >= c.left { c.left = 0; return }
-    c.left -= cost
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let i = y * c.across + x
-            let old = c.cells[i]
-            c.cells[i] = if hides { Cell { ink, order, picture } } else { Cell { ink: mixed(), order: old.order, picture: old.picture || picture } }
+    let hides = covers && !is_thin(r)
+    for y in y0..y1 { paint_row(mut c, y, r.x0, r.x1, ink, hides, picture, order) }
+}
+
+/// The same for the part of a box that lies inside a shape.
+priv fn paint_inside(mut c: Canvas, shape: [Span], r: Area, ink: Ink, covers: bool, picture: bool, order: u64) {
+    if is_nothing(r) { return }
+    let (y0, y1) = cell_range(r.y0, r.y1, c.step, c.down)
+    let hides = covers && !is_thin(r)
+    let i = first_in_row(shape, y0)
+    while i < shape.len() && shape[i].row < y1 && afford(mut c, 1) {
+        let (x0, x1) = (std.f64.max(r.x0, shape[i].x0), std.f64.min(r.x1, shape[i].x1))
+        if x1 > x0 { paint_row(mut c, shape[i].row, x0, x1, ink, hides && x1 - x0 >= THIN, picture, order) }
+        i += 1
+    }
+}
+
+priv fn paint_row(mut c: Canvas, y: u64, from: f64, to: f64, ink: Ink, hides: bool, picture: bool, order: u64) {
+    let (x0, x1) = cell_range(from, to, c.step, c.across)
+    if x1 <= x0 || !afford(mut c, x1 - x0) { return }
+    for i in y * c.across + x0..y * c.across + x1 {
+        let old = c.cells[i]
+        c.cells[i] = if hides { Cell { ink, order, picture } } else { Cell { ink: mixed(), order: old.order, picture: old.picture || picture } }
+    }
+}
+
+/// One straight side of a shape.
+@derive(Copy)
+priv struct Side { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// A piece of a row of cells that lies inside a shape. Lists of them are sorted by row, then by place.
+@derive(Copy)
+priv struct Span { row: u64, x0: f64, x1: f64 }
+
+/// What a crossing or a span costs, measured in painted cells: it takes far more memory than one.
+priv const PIECE: u64 = 8
+
+/// Where a side crosses the middle of a row.
+@derive(Copy)
+priv struct Crossing { row: u64, x: f64, turn: i64 }
+
+/// The inside of a shape, by one of the two rules of PDF: `even_odd` leaves a hole wherever two parts
+/// lie on each other, the other rule only where they are drawn in opposite directions.
+priv fn spans_of(mut c: Canvas, sides: [Side], even_odd: bool) -> Vec<Span> {
+    let hits: Vec<Crossing> = []
+    for s in sides {
+        let (from, to) = cell_range(std.f64.min(s.y0, s.y1), std.f64.max(s.y0, s.y1), c.step, c.down)
+        if to <= from { continue }
+        if !afford(mut c, PIECE * (to - from)) { return [] }
+        let slope = (s.x1 - s.x0) / (s.y1 - s.y0)
+        for row in from..to {
+            hits.push(Crossing { row, x: s.x0 + ((row.to_f64() + 0.5) * c.step - s.y0) * slope, turn: if s.y1 > s.y0 { 1 } else { -1 } })
         }
     }
+    hits.sort_by { (a: Crossing, b: Crossing) -> Ordering => if a.row == b.row { by_number(a.x, b.x) } else { a.row.cmp(b.row) } }
+    let out: Vec<Span> = []
+    let (inside, x0) = (0i64, 0.0f64)
+    for h in hits {
+        let before = inside
+        inside = if even_odd { 1 - inside } else { inside + h.turn }
+        if before == 0 { x0 = h.x } else if inside == 0 && h.x > x0 { out.push(Span { row: h.row, x0, x1: h.x }) }
+    }
+    out
+}
+
+priv fn common_spans(a: [Span], b: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let (i, k) = (0u64, 0u64)
+    while i < a.len() && k < b.len() {
+        let (p, q) = (a[i], b[k])
+        if p.row < q.row { i += 1; continue }
+        if q.row < p.row { k += 1; continue }
+        let (x0, x1) = (std.f64.max(p.x0, q.x0), std.f64.min(p.x1, q.x1))
+        if x1 > x0 { out.push(Span { row: p.row, x0, x1 }) }
+        if p.x1 < q.x1 { i += 1 } else { k += 1 }
+    }
+    out
+}
+
+/// The first span in this row or below it.
+priv fn first_in_row(list: [Span], row: u64) -> u64 {
+    let (lo, hi) = (0u64, list.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].row < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
 priv fn cell_at(c: Canvas, x: f64, y: f64) -> Option<Cell> {

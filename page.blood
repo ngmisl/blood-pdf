@@ -62,7 +62,9 @@ pub struct Shelf {
 @derive(Copy)
 priv struct State {
     ctm: Matrix,
+    /// The box around what may be painted, and which of the machine's shapes narrows it further, plus one.
     clip: Area,
+    shape: u64,
     fill: Ink,
     stroke: Ink,
     fill_parts: u64,
@@ -84,6 +86,8 @@ priv struct State {
 priv struct Machine {
     page: Page,
     canvas: Canvas,
+    /// The clips in force that are not boxes, the innermost last.
+    shapes: Vec<Vec<Span>>,
     order: u64,
     left: u64,
     off: u64,
@@ -148,10 +152,10 @@ pub fn read_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageI
     let (width, height) = if turn == 90 || turn == 270 { (h, w) } else { (w, h) }
     let m = Machine {
         page: Page { width, height, text: std.bytes.Bytes.new(), glyphs: [], unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false },
-        canvas: blank_canvas(width, height), order: 0, left: MAX_TOKENS, off: 0,
+        canvas: blank_canvas(width, height), shapes: [], order: 0, left: MAX_TOKENS, off: 0,
     }
     let st = State {
-        ctm: base, clip: Area { x0: 0.0, y0: 0.0, x1: width, y1: height }, fill: gray(0.0), stroke: gray(0.0), fill_parts: 1, stroke_parts: 1,
+        ctm: base, clip: Area { x0: 0.0, y0: 0.0, x1: width, y1: height }, shape: 0, fill: gray(0.0), stroke: gray(0.0), fill_parts: 1, stroke_parts: 1,
         clear: false, clear_line: false, tints: false, line: 1.0, font: 0, size: 0.0, gap: 0.0, word: 0.0, stretch: 1.0, lead: 0.0, rise: 0.0, mode: 0,
     }
     let stream = page_stream(data, mut doc, id)?
@@ -271,17 +275,24 @@ priv fn form(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, id: pdf.ObjId, oute
     let s = stream_bytes(data, mut doc, id)?
     if off { m.off += 1 }
     draw(data, mut doc, mut shelf, s, if res is .Some(_) { res } else { outer }, State { ctm, clip, ..st }, mut m, deep)?
+    m.shapes.truncate(st.shape)
     if off { m.off -= 1 }
 }
 
-/// The shape being drawn: exact boxes where it is made of boxes, else the space it takes.
+/// The shape being drawn: all its sides, which of its parts are boxes, and the space the others take.
 priv struct Path {
+    sides: Vec<Side>,
     boxes: Vec<Area>,
     loose: Area,
     all: Area,
     corners: Vec<(f64, f64)>,
     curved: bool,
+    /// It has more sides than this reader follows.
+    endless: bool,
 }
+
+/// A shape with more sides is not followed: it only makes the colour of its space unknown.
+priv const MAX_SIDES: u64 = 500_000
 
 priv fn end_part(mut p: Path) {
     let n = p.corners.len()
@@ -289,21 +300,66 @@ priv fn end_part(mut p: Path) {
     let r = nothing()
     for (x, y) in p.corners { r = with_point(r, x, y) }
     p.all = with_point(with_point(p.all, r.x0, r.y0), r.x1, r.y1)
-    let square = !p.curved && n >= 4 && n <= 5
-    if square {
-        for (x, y) in p.corners {
-            let side = std.f64.abs(x - r.x0) < 0.01 || std.f64.abs(x - r.x1) < 0.01
-            let level = std.f64.abs(y - r.y0) < 0.01 || std.f64.abs(y - r.y1) < 0.01
-            if !side || !level { square = false }
-        }
-    }
-    if square { if p.boxes.len() < 100_000 { p.boxes.push(r) } }
+    if !p.curved && is_square(p.corners) { p.boxes.push(r) }
     else { p.loose = with_point(with_point(p.loose, r.x0, r.y0), r.x1, r.y1) }
+    if !p.endless && p.sides.len() + n <= MAX_SIDES {
+        for i in 0..n {
+            let ((x0, y0), (x1, y1)) = (p.corners[i], p.corners[(i + 1) % n])
+            p.sides.push(Side { x0, y0, x1, y1 })
+        }
+    } else {
+        p.sides.clear()
+        p.boxes.clear()
+        p.loose = p.all
+        p.endless = true
+    }
     p.corners.clear()
     p.curved = false
 }
 
+/// Four sides that are level and upright in turn. The last corner may repeat the first.
+priv fn is_square(corners: [(f64, f64)]) -> bool {
+    let n = corners.len()
+    if n < 4 || n > 5 { return false }
+    if n == 5 && !(near(corners[4].0, corners[0].0) && near(corners[4].1, corners[0].1)) { return false }
+    let first = near(corners[0].1, corners[1].1)
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4])
+        let level = near(a.1, b.1)
+        if level == near(a.0, b.0) || level != (if i % 2 == 0 { first } else { !first }) { return false }
+    }
+    true
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.01 }
+
+/// Nothing but one box: no rule and no other part leaves a hole in it.
+priv fn is_box(p: Path) -> bool { p.boxes.len() == 1 && p.sides.len() <= 5 && is_nothing(p.loose) }
+
+/// `c`, `v` or `y` as short straight sides, more of them for a longer curve.
+priv fn push_curve(mut p: Path, m: Matrix, word: str, args: [Tok]) {
+    p.curved = true
+    if args.len() < (if word == "c" { 6 } else { 4 }) { return }
+    let end = place(m, arg(args, 2), arg(args, 1))
+    let b = place(m, arg(args, 4), arg(args, 3))
+    let a = if p.corners.is_empty() { b } else { p.corners[p.corners.len() - 1] }
+    let from = a
+    if word == "c" { a = place(m, arg(args, 6), arg(args, 5)) } else if word == "y" { a = b; b = end }
+    let long = std.f64.hypot(a.0 - from.0, a.1 - from.1) + std.f64.hypot(b.0 - a.0, b.1 - a.1) + std.f64.hypot(end.0 - b.0, end.1 - b.1)
+    let pieces = std.num.clamp(std.f64.ceil(std.f64.sqrt(0.4 * long)).to_u64(), 1, 32)
+    for i in 1..=pieces {
+        let t = i.to_f64() / pieces.to_f64()
+        let u = 1.0 - t
+        let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        push_corner(mut p, (k0 * from.0 + k1 * a.0 + k2 * b.0 + k3 * end.0, k0 * from.1 + k1 * a.1 + k2 * b.1 + k3 * end.1))
+    }
+}
+
+priv fn push_corner(mut p: Path, at: (f64, f64)) { if p.corners.len() <= MAX_SIDES { p.corners.push(at) } }
+
 priv fn clear_path(mut p: Path) {
+    p.sides.clear()
+    p.endless = false
     p.boxes.clear()
     p.corners.clear()
     p.loose = nothing()
@@ -320,8 +376,8 @@ priv fn draw(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, s: [u8], res: Optio
     let saved: Vec<State> = []
     let args: Vec<Tok> = []
     let pool = std.bytes.Bytes.new()
-    let path = Path { boxes: [], loose: nothing(), all: nothing(), corners: [], curved: false }
-    let clips = false
+    let path = Path { sides: [], endless: false, boxes: [], loose: nothing(), all: nothing(), corners: [], curved: false }
+    let (clips, clips_even_odd) = (false, false)
     let tm = identity()
     let line = identity()
     // For each open marked part: does it switch the text off?
@@ -339,7 +395,7 @@ priv fn draw(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, s: [u8], res: Optio
         let w = std.text.from_utf8_lossy(s[t.from..t.to])
         match w {
             "q" => if saved.len() < 4096 { saved.push(st) },
-            "Q" => if saved.len() > 0 { st = saved[saved.len() - 1]; saved.truncate(saved.len() - 1) },
+            "Q" => if saved.len() > 0 { st = saved[saved.len() - 1]; saved.truncate(saved.len() - 1); m.shapes.truncate(st.shape) },
             "cm" => if args.len() >= 6 { st.ctm = times(matrix_args(args), st.ctm) },
             "w" => st.line = arg(args, 1),
             "gs" => if named(data, mut doc, res, "ExtGState", s, args)? is .Some(g) { graphics_state(data, mut doc, mut shelf, g, mut st)? },
@@ -354,17 +410,21 @@ priv fn draw(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, s: [u8], res: Optio
                 end_part(mut path)
             },
             "m" => { end_part(mut path); path.corners.push(place(st.ctm, arg(args, 2), arg(args, 1))) },
-            "l" => if path.corners.len() < 100_000 { path.corners.push(place(st.ctm, arg(args, 2), arg(args, 1))) },
-            "c" | "v" | "y" => {
-                path.curved = true
-                for k in 0..args.len() / 2 { if path.corners.len() < 100_000 { path.corners.push(place(st.ctm, args[2 * k].num, args[2 * k + 1].num)) } }
-            },
+            "l" => push_corner(mut path, place(st.ctm, arg(args, 2), arg(args, 1))),
+            "c" | "v" | "y" => push_curve(mut path, st.ctm, w, args),
             "h" => end_part(mut path),
-            "W" | "W*" => clips = true,
+            "W" | "W*" => { clips = true; clips_even_odd = w == "W*" },
             "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "S" | "s" | "n" => {
                 end_part(mut path)
-                if m.off == 0 && w != "n" { paint_path(mut m, path, st, w != "S" && w != "s", w != "f" && w != "F" && w != "f*") }
-                if clips && !is_nothing(path.all) { st.clip = common(st.clip, path.all) }
+                if m.off == 0 && w != "n" { paint_path(mut m, path, st, w != "S" && w != "s", w != "f" && w != "F" && w != "f*", w.ends_with("*")) }
+                if clips && !is_nothing(path.all) {
+                    st.clip = common(st.clip, path.all)
+                    if !is_box(path) && !path.endless {
+                        let inside = shape_of(mut m, path, st, clips_even_odd)
+                        m.shapes.push(move inside)
+                        st.shape = m.shapes.len()
+                    }
+                }
                 clips = false
                 clear_path(mut path)
             },
@@ -507,11 +567,25 @@ priv fn ink_args(args: [Tok], parts: u64) -> Ink {
     }
 }
 
-priv fn paint_path(mut m: Machine, p: Path, st: State, fills: bool, strokes: bool) {
+/// What a path encloses, inside the clip.
+priv fn shape_of(mut m: Machine, p: Path, st: State, even_odd: bool) -> Vec<Span> {
+    let inside = spans_of(mut m.canvas, p.sides, even_odd)
+    if st.shape == 0 || !afford(mut m.canvas, PIECE * (inside.len() + m.shapes[st.shape - 1].len())) { return inside }
+    common_spans(inside, m.shapes[st.shape - 1])
+}
+
+priv fn paint_path(mut m: Machine, p: Path, st: State, fills: bool, strokes: bool, even_odd: bool) {
     m.order += 1
     if fills && !st.clear {
         if !is_nothing(p.loose) { paint(mut m.canvas, common(p.loose, st.clip), mixed(), false, false, m.order) }
-        for r in p.boxes { paint(mut m.canvas, common(r, st.clip), st.fill, !st.tints, false, m.order) }
+        // Boxes in one path can leave holes in each other: that is how frames are drawn.
+        let whole = is_box(p) && st.shape == 0
+        let inside: Vec<Span> = if whole || p.boxes.is_empty() { [] } else { shape_of(mut m, p, st, even_odd) }
+        for b in p.boxes {
+            let r = common(b, st.clip)
+            if whole || is_thin(r) { paint(mut m.canvas, r, st.fill, !st.tints, false, m.order) }
+            else { paint_inside(mut m.canvas, inside, r, st.fill, !st.tints, false, m.order) }
+        }
     }
     if strokes && !st.clear_line && !is_nothing(p.all) {
         // A thick line can serve as the background of a title.
@@ -527,7 +601,8 @@ priv fn picture(mut m: Machine, st: State, covers: bool) {
     if m.off > 0 || st.clear { return }
     m.order += 1
     let r = common(moved(st.ctm, Area { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }), st.clip)
-    paint(mut m.canvas, r, mixed(), covers && !st.tints, true, m.order)
+    if st.shape == 0 { paint(mut m.canvas, r, mixed(), covers && !st.tints, true, m.order) }
+    else { paint_inside(mut m.canvas, m.shapes[st.shape - 1], r, mixed(), covers && !st.tints, true, m.order) }
 }
 
 priv fn object(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, x: pdf.ObjId, res: Option<pdf.ObjId>, st: State, mut m: Machine, deep: u64) fails { pdf.Error } {
@@ -601,8 +676,11 @@ priv fn show(f: Font, s: [u8], st: State, mut tm: Matrix, mut m: Machine) fails 
 }
 
 /// The middle of a letter: along its line by half its width, and up by a third of its size.
-priv fn middle(g: Glyph, dx: f64, dy: f64) -> (f64, f64) {
-    (g.x + dx * g.width * 0.5 + dy * g.size * 0.3, g.y + dy * g.width * 0.5 - dx * g.size * 0.3)
+priv fn middle(g: Glyph, dx: f64, dy: f64) -> (f64, f64) { spot(g, dx, dy, 0.5) }
+
+/// The same height, but `part` of the width along the line: 0 is where the letter starts, 1 its end.
+priv fn spot(g: Glyph, dx: f64, dy: f64, part: f64) -> (f64, f64) {
+    (g.x + dx * g.width * part + dy * g.size * 0.3, g.y + dy * g.width * part - dx * g.size * 0.3)
 }
 
 priv fn why_hidden(m: Machine, st: State, g: Glyph, dx: f64, dy: f64) -> Hidden {
@@ -615,8 +693,17 @@ priv fn why_hidden(m: Machine, st: State, g: Glyph, dx: f64, dy: f64) -> Hidden 
     let strokes = st.mode % 4 == 1 || st.mode % 4 == 2
     if (!fills || st.clear) && (!strokes || st.clear_line) { return .SeeThrough }
     let .Some(c) = cell_at(m.canvas, x, y) else { return .No }
-    if (!fills || same_ink(st.fill, c.ink)) && (!strokes || same_ink(st.stroke, c.ink)) { return .SameColour }
-    .No
+    if stands_out(st, c.ink, fills, strokes) { return .No }
+    // On the edge of a box a part of the letter can still be seen.
+    for part in [0.0f64, 1.0] {
+        let (ex, ey) = spot(g, dx, dy, part)
+        if cell_at(m.canvas, ex, ey) is .Some(e) { if e.ink.known && stands_out(st, e.ink, fills, strokes) { return .No } }
+    }
+    .SameColour
+}
+
+priv fn stands_out(st: State, behind: Ink, fills: bool, strokes: bool) -> bool {
+    (fills && !same_ink(st.fill, behind)) || (strokes && !same_ink(st.stroke, behind))
 }
 
 /// Once all is drawn: which letters lie under something, and is this page a scan?
