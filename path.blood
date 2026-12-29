@@ -1,0 +1,232 @@
+/// The shapes a page draws, as straight sides on the page: what a fill covers, and what a line does.
+namespace blood_pdf
+
+/// The points of all parts, one after the other. Curves are short straight pieces here.
+priv struct Path {
+    points: Vec<(f64, f64)>,
+    parts: Vec<Part>,
+    /// Where the part being drawn begins in `points`.
+    open: u64,
+    /// Where a part goes on that starts without `m`, after `h` or `re`.
+    from: Option<(f64, f64)>,
+    all: Area,
+    /// It has more points than this reader follows.
+    endless: bool,
+}
+
+@derive(Copy)
+priv struct Part { from: u64, to: u64, closed: bool }
+
+/// A shape with more points is not followed, and the page is marked as not certain.
+priv const MAX_POINTS: u64 = 500_000
+
+priv fn new_path() -> Path { Path { points: [], parts: [], open: 0, from: .None, all: nothing(), endless: false } }
+
+priv fn clear_path(mut p: Path) {
+    p.points.clear()
+    p.parts.clear()
+    p.open = 0
+    p.from = .None
+    p.all = nothing()
+    p.endless = false
+}
+
+priv fn move_to(mut p: Path, at: (f64, f64)) {
+    end_part(mut p, false)
+    p.from = .Some(at)
+}
+
+priv fn line_to(mut p: Path, at: (f64, f64)) {
+    if p.points.len() >= MAX_POINTS { p.endless = true; return }
+    if p.points.len() == p.open { if p.from is .Some(start) { p.points.push(start) } }
+    p.points.push(at)
+}
+
+priv fn end_part(mut p: Path, closed: bool) {
+    let (from, to) = (p.open, p.points.len())
+    if to == from {
+        // A place without a line. It draws nothing, but a clip made of it shows nothing.
+        if p.from is .Some((x, y)) { p.all = with_point(p.all, x, y) }
+        return
+    }
+    for i in from..to { p.all = with_point(p.all, p.points[i].0, p.points[i].1) }
+    p.parts.push(Part { from, to, closed })
+    p.from = .Some(p.points[from])
+    p.open = to
+}
+
+/// `re`: a part with four corners, which `m` may have turned or bent.
+priv fn push_box(mut p: Path, m: Matrix, r: Area) {
+    move_to(mut p, place(m, r.x0, r.y0))
+    line_to(mut p, place(m, r.x1, r.y0))
+    line_to(mut p, place(m, r.x1, r.y1))
+    line_to(mut p, place(m, r.x0, r.y1))
+    end_part(mut p, true)
+}
+
+/// `c`, `v` or `y` as short straight sides, more of them for a longer curve.
+priv fn push_curve(mut p: Path, m: Matrix, word: str, args: [Tok]) {
+    if args.len() < (if word == "c" { 6 } else { 4 }) { return }
+    let end = place(m, arg(args, 2), arg(args, 1))
+    let b = place(m, arg(args, 4), arg(args, 3))
+    let from = if p.points.len() > p.open { p.points[p.points.len() - 1] } else { p.from ?? b }
+    let a = from
+    if word == "c" { a = place(m, arg(args, 6), arg(args, 5)) } else if word == "y" { a = b; b = end }
+    let long = std.f64.hypot(a.0 - from.0, a.1 - from.1) + std.f64.hypot(b.0 - a.0, b.1 - a.1) + std.f64.hypot(end.0 - b.0, end.1 - b.1)
+    let pieces = if long < 2500.0 { std.f64.ceil(std.f64.sqrt(0.4 * long)).to_u64() + 1 } else { 32 }
+    for i in 1..=pieces {
+        let t = i.to_f64() / pieces.to_f64()
+        let u = 1.0 - t
+        let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        line_to(mut p, (k0 * from.0 + k1 * a.0 + k2 * b.0 + k3 * end.0, k0 * from.1 + k1 * a.1 + k2 * b.1 + k3 * end.1))
+    }
+}
+
+/// Nothing but one level box: then no rule and no other part leaves a hole in it.
+priv fn is_box(p: Path) -> bool {
+    if p.parts.len() != 1 { return false }
+    let n = p.points.len()
+    if n < 4 || n > 5 { return false }
+    if n == 5 && !(near(p.points[4].0, p.points[0].0) && near(p.points[4].1, p.points[0].1)) { return false }
+    let first = near(p.points[0].1, p.points[1].1)
+    for i in 0..4 {
+        let (a, b) = (p.points[i], p.points[(i + 1) % 4])
+        let level = near(a.1, b.1)
+        if level == near(a.0, b.0) || level != (if i % 2 == 0 { first } else { !first }) { return false }
+    }
+    true
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.01 }
+
+/// What a fill goes by: every part, closed.
+priv fn sides_of(p: Path) -> Vec<Side> {
+    let out: Vec<Side> = []
+    for part in p.parts {
+        let a = p.points[part.to - 1]
+        for i in part.from..part.to {
+            let b = p.points[i]
+            out.push(Side { x0: a.0, y0: a.1, x1: b.0, y1: b.1 })
+            a = b
+        }
+    }
+    out
+}
+
+/// How a line is drawn: half its width, the form of its ends and corners, and how sharp a corner may be.
+@derive(Copy)
+priv struct Pen { half: f64, ends: u64, corners: u64, sharp: f64 }
+
+/// From the page back to the measure that widths and dashes are given in.
+priv fn turned_back(m: Matrix) -> Option<Matrix> {
+    let det = m.a * m.d - m.b * m.c
+    if std.f64.abs(det) < 1.0e-9 { return .None }
+    .Some(Matrix { a: m.d / det, b: 0.0 - m.b / det, c: 0.0 - m.c / det, d: m.a / det, e: 0.0, f: 0.0 })
+}
+
+/// Direction and length from `a` to `b`, in the measure of `back`.
+priv fn way(back: Matrix, a: (f64, f64), b: (f64, f64)) -> (f64, f64, f64) {
+    let (x, y) = place(back, b.0 - a.0, b.1 - a.1)
+    let long = std.f64.hypot(x, y)
+    if long > 0.0 { (x / long, y / long, long) } else { (1.0, 0.0, 0.0) }
+}
+
+/// Steps of no length have no direction, and would make corners where there are none.
+priv fn without_steps(points: [(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for q in points { if out.is_empty() || out[out.len() - 1] != q { out.push(q) } }
+    if closed { while out.len() > 1 && out[out.len() - 1] == out[0] { out.truncate(out.len() - 1) } }
+    out
+}
+
+/// Piece `i` of a line, as the outline of everything the pen touches, with the corner or the end after
+/// it. All outlines run the same way round, so that together they leave no holes. `m` has no shift.
+priv fn push_stroke(mut out: Vec<Side>, p: [(f64, f64)], i: u64, closed: bool, m: Matrix, back: Matrix, pen: Pen, fine: bool) {
+    let n = p.len()
+    let h = pen.half
+    if n == 1 {
+        if pen.ends == 1 { push_disc(mut out, p[0], m, h) }
+        if pen.ends == 2 { push_ring(mut out, p[0], m, [(0.0 - h, 0.0 - h), (h, 0.0 - h), (h, h), (0.0 - h, h)]) }
+        return
+    }
+    let (a, b) = (p[i], p[(i + 1) % n])
+    let (first, last) = (!closed && i == 0, !closed && i + 2 == n)
+    let (tx, ty, long) = way(back, a, b)
+    let (before, after) = (if first && pen.ends == 2 { 0.0 - h } else { 0.0 }, if last && pen.ends == 2 { long + h } else { long })
+    let (nx, ny) = (0.0 - ty * h, tx * h)
+    let (ax, ay, bx, by) = (tx * before, ty * before, tx * after, ty * after)
+    push_ring(mut out, a, m, [(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)])
+    if !fine { return }
+    if first && pen.ends == 1 { push_disc(mut out, a, m, h) }
+    if last { if pen.ends == 1 { push_disc(mut out, b, m, h) }; return }
+    if pen.corners == 1 { push_disc(mut out, b, m, h); return }
+    let (ux, uy, _) = way(back, b, p[(i + 2) % n])
+    // The gap at a corner is on its outer side.
+    let side = if tx * uy - ty * ux > 0.0 { 0.0 - h } else { h }
+    let (o, q) = ((0.0 - ty * side, tx * side), (0.0 - uy * side, ux * side))
+    let open = 1.0 + tx * ux + ty * uy
+    if pen.corners == 0 && open > 1.0e-6 && 2.0 / open <= pen.sharp * pen.sharp {
+        push_ring(mut out, b, m, [(0.0, 0.0), o, ((o.0 + q.0) / open, (o.1 + q.1) / open), q])
+    } else { push_ring(mut out, b, m, [(0.0, 0.0), o, q]) }
+}
+
+priv fn push_disc(mut out: Vec<Side>, at: (f64, f64), m: Matrix, half: f64) {
+    let ring: Vec<(f64, f64)> = []
+    for k in 0..16 {
+        let turn = k.to_f64() * 0.39269908169872414
+        ring.push((half * std.f64.cos(turn), half * std.f64.sin(turn)))
+    }
+    push_ring(mut out, at, m, ring)
+}
+
+/// A closed piece around a place, always the same way round on the page.
+priv fn push_ring(mut out: Vec<Side>, at: (f64, f64), m: Matrix, ring: [(f64, f64)]) {
+    let p: Vec<(f64, f64)> = []
+    for (x, y) in ring { let (dx, dy) = place(m, x, y); p.push((at.0 + dx, at.1 + dy)) }
+    let n = p.len()
+    let twice = 0.0
+    for i in 0..n { let k = (i + 1) % n; twice += (p[i].0 - at.0) * (p[k].1 - at.1) - (p[k].0 - at.0) * (p[i].1 - at.1) }
+    for i in 0..n {
+        let k = (i + 1) % n
+        out.push(if twice > 0.0 { Side { x0: p[i].0, y0: p[i].1, x1: p[k].0, y1: p[k].1 } } else { Side { x0: p[k].0, y0: p[k].1, x1: p[i].0, y1: p[i].1 } })
+    }
+}
+
+/// The same path cut into its dashes. `lengths` are dash, gap, dash and so on, not all zero, and
+/// start at `phase`.
+priv fn dashed(p: Path, back: Matrix, lengths: [f64], phase: f64) -> Path {
+    let out = new_path()
+    let sum = 0.0
+    for v in lengths { sum += std.f64.max(v, 0.0) }
+    let n = lengths.len()
+    // An odd list is gone through twice before dash and gap are in their old places.
+    let round = if n % 2 == 1 { 2.0 * sum } else { sum }
+    let begin = phase - round * std.f64.floor(phase / round)
+    for part in p.parts {
+        let (k, rest) = (0u64, begin)
+        while rest >= std.f64.max(lengths[k % n], 0.0) && k < 2 * n { rest -= std.f64.max(lengths[k % n], 0.0); k += 1 }
+        let left = std.f64.max(lengths[k % n], 0.0) - rest
+        let last = if part.closed { part.to + 1 } else { part.to }
+        let a = p.points[part.from]
+        if k % 2 == 0 { move_to(mut out, a) }
+        for i in part.from + 1..last {
+            let b = p.points[if i == part.to { part.from } else { i }]
+            let (_, _, long) = way(back, a, b)
+            let done = 0.0
+            while long - done > left && !out.endless {
+                done += left
+                let t = done / long
+                let at = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                if k % 2 == 0 { line_to(mut out, at); end_part(mut out, false) } else { move_to(mut out, at) }
+                k += 1
+                left = std.f64.max(lengths[k % n], 0.0)
+            }
+            left -= long - done
+            if k % 2 == 0 { line_to(mut out, b) }
+            a = b
+        }
+        end_part(mut out, false)
+        out.from = .None
+    }
+    out
+}

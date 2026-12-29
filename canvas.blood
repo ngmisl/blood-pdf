@@ -73,74 +73,122 @@ priv fn light(v: f64) -> f64 {
     if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
 }
 
+/// One small square of the page: its colour, since when something hides what was there before,
+/// and how much still shows through what came over it later.
 @derive(Copy)
-priv struct Cell { ink: Ink, order: u64, picture: bool }
+priv struct Cell { ink: u32, order: u32, shows: f32 }
+
+/// The colour of a cell is known. Without this mark it is anything.
+priv const KNOWN: u32 = 0x4000_0000
+priv const PICTURE: u32 = 0x8000_0000
+
+/// A colour in one number, ten bits for each part. What is out of range counts as the end of the range.
+priv fn as_number(i: Ink) -> u32 {
+    if !i.known { return 0 }
+    KNOWN | (ten_bits(i.r) << 20) | (ten_bits(i.g) << 10) | ten_bits(i.b)
+}
+
+priv fn ten_bits(v: f64) -> u32 { (std.f64.clamp(v, 0.0, 1.0) * 1023.0 + 0.5).to_u32() }
+
+priv fn as_ink(v: u32) -> Ink {
+    if v & KNOWN == 0 { return mixed() }
+    Ink { r: ((v >> 20) & 1023).to_f64() / 1023.0, g: ((v >> 10) & 1023).to_f64() / 1023.0, b: (v & 1023).to_f64() / 1023.0, known: true }
+}
+
+/// The colour that comes out when `over` takes the share `covers` of the light.
+priv fn blended(below: Ink, over: Ink, covers: f64) -> Ink {
+    if !below.known || !over.known { return mixed() }
+    Ink { r: below.r + (over.r - below.r) * covers, g: below.g + (over.g - below.g) * covers, b: below.b + (over.b - below.b) * covers, known: true }
+}
 
 priv struct Canvas {
     across: u64,
     down: u64,
     step: f64,
-    cells: Vec<Cell>,
+    /// Row by row from the top. A row without cells is still blank paper.
+    rows: Vec<Vec<Cell>>,
+    /// When something was last painted, and whether any of it was a picture.
+    newest: u64,
+    pictures: bool,
     left: u64,
+    /// Something was drawn that is missing here, so nothing on this page is certain.
+    lost: bool,
 }
 
 /// How many cells may be painted before the reader stops watching colours on a page.
-priv const MAX_PAINT: u64 = 60_000_000
+priv const MAX_PAINT: u64 = 250_000_000
 
+/// Cells of one point on an ordinary page, finer on a small one, coarser on a poster.
 priv fn blank_canvas(width: f64, height: f64) -> Canvas {
-    let step = std.f64.max(2.0, std.f64.max(width, height) / 600.0)
+    let area = width * height
+    let step = std.f64.max(std.f64.clamp(std.f64.sqrt(area / 500_000.0), 0.25, 1.0), std.f64.sqrt(area / 2_000_000.0))
     let across = (width / step).to_u64() + 1
     let down = (height / step).to_u64() + 1
-    Canvas { across, down, step, cells: Vec.filled(across * down, Cell { ink: gray(1.0), order: 0, picture: false }), left: MAX_PAINT }
+    let rows: Vec<Vec<Cell>> = []
+    for _ in 0..down { rows.push([]) }
+    Canvas { across, down, step, rows, newest: 0, pictures: false, left: MAX_PAINT, lost: false }
 }
 
-priv fn cell_range(lo: f64, hi: f64, step: f64, n: u64) -> (u64, u64) {
-    // A cell counts as painted when its middle is.
-    let from = std.f64.max(0.0, std.f64.ceil(lo / step - 0.5)).to_u64()
-    let to = std.f64.max(0.0, std.f64.ceil(hi / step - 0.5)).to_u64()
-    (std.num.min<u64>(from, n), std.num.min<u64>(to, n))
-}
+priv fn paper() -> Cell { Cell { ink: as_number(gray(1.0)), order: 0, shows: 1.0f32 } }
 
-/// A thin bar underlines or strikes out, it hides nothing.
-priv const THIN: f64 = 3.0
+/// The cells between two places. A cell counts as painted when its middle is.
+priv fn cell_range(lo: f64, hi: f64, step: f64, n: u64) -> (u64, u64) { (cell_from(lo / step - 0.5, n), cell_from(hi / step - 0.5, n)) }
 
-priv fn is_thin(r: Area) -> bool { r.x1 - r.x0 < THIN || r.y1 - r.y0 < THIN }
+/// Also for numbers that are far too large, or none.
+priv fn cell_from(v: f64, n: u64) -> u64 { if !(v > 0.0) { 0 } else if v >= n.to_f64() { n } else { std.f64.ceil(v).to_u64() } }
 
 /// Takes `cost` from what may still be painted. False once it is used up.
 priv fn afford(mut c: Canvas, cost: u64) -> bool {
-    if cost >= c.left { c.left = 0; return false }
+    if cost >= c.left { c.left = 0; c.lost = true; return false }
     c.left -= cost
     true
 }
 
-/// Paints a box. What only dims or tints the page changes the colour to "not known",
-/// but does not count as covering what is below.
-priv fn paint(mut c: Canvas, r: Area, ink: Ink, covers: bool, picture: bool, order: u64) {
+/// What a shape is painted with. `covers` is the share of what is below that it takes away: 1 for
+/// an ordinary colour, 0 for something with holes that nobody knows.
+@derive(Copy)
+priv struct Paint { ink: Ink, covers: f64, picture: bool, order: u64 }
+
+priv fn paint_box(mut c: Canvas, r: Area, p: Paint) {
     if is_nothing(r) { return }
     let (y0, y1) = cell_range(r.y0, r.y1, c.step, c.down)
-    let hides = covers && !is_thin(r)
-    for y in y0..y1 { paint_row(mut c, y, r.x0, r.x1, ink, hides, picture, order) }
+    for y in y0..y1 { paint_row(mut c, y, r.x0, r.x1, p) }
 }
 
-/// The same for the part of a box that lies inside a shape.
-priv fn paint_inside(mut c: Canvas, shape: [Span], r: Area, ink: Ink, covers: bool, picture: bool, order: u64) {
+/// The same for the part of a shape that lies inside a box.
+priv fn paint_spans(mut c: Canvas, shape: [Span], r: Area, p: Paint) {
     if is_nothing(r) { return }
     let (y0, y1) = cell_range(r.y0, r.y1, c.step, c.down)
-    let hides = covers && !is_thin(r)
     let i = first_in_row(shape, y0)
     while i < shape.len() && shape[i].row < y1 && afford(mut c, 1) {
-        let (x0, x1) = (std.f64.max(r.x0, shape[i].x0), std.f64.min(r.x1, shape[i].x1))
-        if x1 > x0 { paint_row(mut c, shape[i].row, x0, x1, ink, hides && x1 - x0 >= THIN, picture, order) }
+        paint_row(mut c, shape[i].row, std.f64.max(r.x0, shape[i].x0), std.f64.min(r.x1, shape[i].x1), p)
         i += 1
     }
 }
 
-priv fn paint_row(mut c: Canvas, y: u64, from: f64, to: f64, ink: Ink, hides: bool, picture: bool, order: u64) {
+priv fn paint_row(mut c: Canvas, y: u64, from: f64, to: f64, p: Paint) {
     let (x0, x1) = cell_range(from, to, c.step, c.across)
     if x1 <= x0 || !afford(mut c, x1 - x0) { return }
-    for i in y * c.across + x0..y * c.across + x1 {
-        let old = c.cells[i]
-        c.cells[i] = if hides { Cell { ink, order, picture } } else { Cell { ink: mixed(), order: old.order, picture: old.picture || picture } }
+    if c.rows[y].is_empty() { c.rows[y] = Vec.filled(c.across, paper()) }
+    c.newest = p.order
+    c.pictures = c.pictures || p.picture
+    let mark = if p.picture { PICTURE } else { 0u32 }
+    let order = p.order.to_u32()
+    if p.covers > 0.95 {
+        let cell = Cell { ink: as_number(p.ink) | mark, order, shows: 1.0f32 }
+        for i in x0..x1 { c.rows[y][i] = cell }
+        return
+    }
+    // Neighbours mostly have the same colour, so it is mixed once for all of them.
+    let (last, ink) = (0u32, 0u32)
+    for i in x0..x1 {
+        let old = c.rows[y][i]
+        if old.ink != last || ink == 0 {
+            last = old.ink
+            ink = as_number(blended(as_ink(last), if p.covers > 0.0 { p.ink } else { mixed() }, p.covers)) | mark | (last & PICTURE)
+        }
+        let shows = old.shows * (1.0 - p.covers).to_f32()
+        c.rows[y][i] = if shows < 0.1f32 { Cell { ink, order, shows: 1.0f32 } } else { Cell { ink, order: old.order, shows } }
     }
 }
 
@@ -153,7 +201,7 @@ priv struct Side { x0: f64, y0: f64, x1: f64, y1: f64 }
 priv struct Span { row: u64, x0: f64, x1: f64 }
 
 /// What a crossing or a span costs, measured in painted cells: it takes far more memory than one.
-priv const PIECE: u64 = 8
+priv const PIECE: u64 = 30
 
 /// Where a side crosses the middle of a row.
 @derive(Copy)
@@ -207,9 +255,27 @@ priv fn first_in_row(list: [Span], row: u64) -> u64 {
     lo
 }
 
-priv fn cell_at(c: Canvas, x: f64, y: f64) -> Option<Cell> {
-    if x < 0.0 || y < 0.0 || c.left == 0 { return .None }
-    let (i, j) = ((x / c.step).to_u64(), (y / c.step).to_u64())
-    if i >= c.across || j >= c.down { return .None }
-    .Some(c.cells[j * c.across + i])
+/// Row and column of the cell at a place, or nothing outside of the page.
+priv fn cell_at(c: Canvas, x: f64, y: f64) -> Option<(u64, u64)> {
+    let (i, j) = (x / c.step, y / c.step)
+    if !(i >= 0.0 && j >= 0.0 && i < c.across.to_f64() && j < c.down.to_f64()) { return .None }
+    .Some((j.to_u64(), i.to_u64()))
+}
+
+/// How much of the page is pictures, 0 to 1.
+priv fn picture_share(c: Canvas) -> f64 {
+    if !c.pictures { return 0.0 }
+    let shown: u64 = 0
+    for row in c.rows { for cell in row { if cell.ink & PICTURE != 0 { shown += 1 } } }
+    shown.to_f64() / (c.across * c.down).to_f64()
+}
+
+/// Whether a place lies inside a shape.
+priv fn is_inside(list: [Span], row: u64, x: f64) -> bool {
+    let (lo, hi) = (0u64, list.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].row < row || (list[mid].row == row && list[mid].x1 <= x) { lo = mid + 1 } else { hi = mid }
+    }
+    lo < list.len() && list[lo].row == row && list[lo].x0 <= x
 }

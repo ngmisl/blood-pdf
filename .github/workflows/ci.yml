@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: sudo apt-get update && sudo apt-get install -y clang poppler-utils python3-numpy fonts-liberation
       # Always the latest release. The installer checks it against the checksums of that release.
       - name: Install Blood
         run: |
@@ -24,3 +24,5 @@ jobs:
       # Takes the pdf package of the same release.
       - run: blood pkg update && blood check && blood test
       - run: blood build --opt 3
+      # Hidden text, against what Poppler draws.
+      - run: /usr/bin/python3 tools/hidden.py --pages 2000

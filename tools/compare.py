@@ -34,7 +34,7 @@ def ours(path):
     r = subprocess.run([HERE / "blood_pdf", "read", path, "all", "--raw"], capture_output=True, timeout=60)
     took = time.time() - begin
     lines = r.stdout.decode().split("\n")[1:]
-    text = "\n".join(l for l in lines if not re.match(r"=== page \d+ ===$", l) and not re.match(r"\[.*(would not see|cannot be read|no text in the file|a scan|does not say).*\]$|\[empty\]$", l))
+    text = "\n".join(l for l in lines if not re.match(r"=== page \d+ ===$", l) and not re.match(r"\[.*(would not see|cannot be read|no text in the file|a scan|does not say|is not known|among its text).*\]$|\[empty\]$", l))
     return r.returncode, text, took, r.stderr.decode().strip()
 
 

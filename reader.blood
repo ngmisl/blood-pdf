@@ -12,6 +12,10 @@ pub struct Sheet {
     pub ghosts: u64,
     pub picture: f64,
     pub scan: bool,
+    /// Too much was drawn to say which letters a person sees.
+    pub blind: bool,
+    /// Letters on a picture or something else whose colours this reader does not know.
+    pub unsure: u64,
     /// What a person would not see, and why.
     pub unseen: Vec<Unseen>,
     /// Why the page could not be read, or nothing.
@@ -45,9 +49,9 @@ pub fn sheet(mut r: Reader, i: u64) -> Sheet requires i < r.pages.len() {
         .Ok(p) => {
             let (letters, hidden) = (0u64, 0u64)
             for g in p.glyphs { if !g.blank { if g.hidden is .No { letters += 1 } else { hidden += 1 } } }
-            Sheet { lines: page_lines(p), height: p.height, letters, hidden, unknown: p.unknown, guessed: p.guessed, ghosts: p.ghosts, picture: p.picture, scan: p.scan, unseen: unseen_in(p), trouble: "" }
+            Sheet { lines: page_lines(p), height: p.height, letters, hidden, unknown: p.unknown, guessed: p.guessed, ghosts: p.ghosts, picture: p.picture, scan: p.scan, blind: p.blind, unsure: p.unsure, unseen: unseen_in(p), trouble: "" }
         },
-        .Err(e) => Sheet { lines: [], height: 0.0, letters: 0, hidden: 0, unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, unseen: [], trouble: pdf.format_pdf_error(e) },
+        .Err(e) => Sheet { lines: [], height: 0.0, letters: 0, hidden: 0, unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false, unsure: 0, unseen: [], trouble: pdf.format_pdf_error(e) },
     }
     r.sheets[i] = .Some(s.clone())
     s
