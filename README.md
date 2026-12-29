@@ -18,6 +18,11 @@ nothing else: no network.
 
 More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/awesome-blood/).
 
+> "blood_pdf beats omp's built-in reader on hidden text, Arabic, and the headings I thought were
+> dropped."
+>
+> -- Alice
+
 ## Use
 
     blood pkg update                  # once, for Blood's own pdf package
