@@ -18,8 +18,8 @@ nothing else: no network.
 
 More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/awesome-blood/).
 
-> "blood_pdf beats omp's built-in reader on hidden text, Arabic, and the headings I thought were
-> dropped."
+> "blood_pdf caught hidden text that omp's built-in reader passed on, and got our Arabic company name
+> right. It can also leave out visible text, so run `check` on anything important."
 >
 > -- Alice
 
@@ -74,7 +74,8 @@ Exit codes: 0 done. 1 `find` found nothing, or `check` found hidden text. 2 the 
 - **Formulas.** The letters are there, the layout is not: `x²` becomes `x2`, fractions fall apart.
 - **Tables** with cells of several lines, or with rows that are not level, may come out in pieces.
 - **Vertical writing** is not tried out.
-- Hidden text has more ways than `check` knows, a colour that is almost the background for one.
+- Hidden text has more ways than `check` knows: a colour that is almost the background, or text on a
+  round or slanted shape in the shape's own colour.
   "No hidden text found" is not "there is none".
 - The number of tokens in `map` is a guess, mostly within 15 % for o200k. Other models count differently.
 
