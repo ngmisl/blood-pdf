@@ -80,7 +80,7 @@ through `blood_pdf`:
     omp plugin install github:ngmisl/blood-pdf
 
 The program itself comes from the [releases](https://github.com/ngmisl/blood-pdf/releases), for Linux
-(x86_64, arm64; glibc from 2024 or newer) and macOS (arm64). Here for Linux on x86_64:
+(x86_64, arm64; glibc 2.34 or newer, as in Ubuntu 22.04) and macOS (arm64). Here for Linux on x86_64:
 
     cd "$(mktemp -d)"
     curl -fLO https://github.com/ngmisl/blood-pdf/releases/latest/download/blood_pdf-linux-x86_64.tar.gz
