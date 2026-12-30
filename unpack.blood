@@ -5,17 +5,48 @@ priv fn unpack(filter: str, s: [u8]) -> Vec<u8> fails { pdf.Error } {
     if filter == "FlateDecode" || filter == "Fl" { return inflate(s)? }
     if filter == "ASCII85Decode" || filter == "A85" { return ascii85(s) }
     if filter == "ASCIIHexDecode" || filter == "AHx" { return ascii_hex(s) }
-    if filter == "LZWDecode" || filter == "LZW" { return lzw(s)? }
+    if filter == "LZWDecode" || filter == "LZW" { return lzw(s, 1)? }
     if filter == "RunLengthDecode" || filter == "RL" { return run_length(s)? }
     fail .Unsupported { what: "stream filter $filter" }
 }
 
-/// A damaged end keeps what came before it: half a page is better than none.
+/// The checksum at the end may be wrong or missing, as long as the data itself ends well.
 priv fn inflate(s: [u8]) -> Vec<u8> fails { pdf.Error } {
     let out: Vec<u8> = []
-    let opts = std.compress.deflate.Options { max_out: MAX_STREAM, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: std.num.min<u64>(s.len() * 4, 1_048_576) }
-    let done = try std.compress.deflate.inflate_zlib_consumed_into(s, opts, mut out)
-    if done is .Err(_) && out.is_empty() { fail .BadDecompress { msg: "damaged Flate data" } }
+    if (try std.compress.deflate.inflate_zlib_consumed_into(s, flate_options(s.len()), mut out)) is .Ok(_) { return out }
+    let rest: Vec<u8> = []
+    if flate_part(s, s.len(), mut rest) != .Whole { fail .BadDecompress { msg: "damaged Flate data" } }
+    rest
+}
+
+priv fn flate_options(size: u64) -> std.compress.deflate.Options {
+    std.compress.deflate.Options { max_out: MAX_STREAM, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: std.num.min<u64>(size * 4, 1_048_576) }
+}
+
+@derive(Eq)
+priv enum Outcome { Whole, Cut, Wrong }
+
+/// Unpacks the first `size` bytes of Flate data without its checksum.
+priv fn flate_part(s: [u8], size: u64, mut out: Vec<u8>) -> Outcome {
+    if size < 3 || s[0] & 15 != 8 || (s[0].to_u64() * 256 + s[1].to_u64()) % 31 != 0 || s[1] & 32 != 0 { return .Wrong }
+    match (try std.compress.deflate.inflate_prefix_into(s[2..size], flate_options(size), std.compress.deflate.WINDOW, mut out)) {
+        .Ok(.Complete { .. }) => .Whole,
+        .Ok(_) => .Cut,
+        .Err(_) => .Wrong,
+    }
+}
+
+/// What comes before the damage in Flate data. For pictures: half a page is better than none.
+priv fn before_damage(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if flate_part(s, s.len(), mut out) != .Wrong { return out }
+    // Data that is cut off gives all it has, so the longest beginning that is not wrong is wanted.
+    let (good, bad) = (2u64, s.len())
+    while bad - good > 1 {
+        let mid = (good + bad) / 2
+        let part: Vec<u8> = []
+        if flate_part(s, mid, mut part) == .Wrong { bad = mid } else { good = mid; out = move part }
+    }
     out
 }
 
@@ -81,8 +112,8 @@ priv fn run_length(s: [u8]) -> Vec<u8> fails { pdf.Error } {
     out
 }
 
-/// LZW as PDF uses it: codes of 9 to 12 bits that widen one code early.
-priv fn lzw(s: [u8]) -> Vec<u8> fails { pdf.Error } {
+/// LZW as PDF uses it: codes of 9 to 12 bits that widen `early` codes before they have to, as a rule 1.
+priv fn lzw(s: [u8], early: u64) -> Vec<u8> fails { pdf.Error } {
     let out: Vec<u8> = []
     // Each code above 257 is a stretch of what was already written.
     let from: Vec<u64> = Vec.filled(4096, 0)
@@ -115,7 +146,67 @@ priv fn lzw(s: [u8]) -> Vec<u8> fails { pdf.Error } {
             next += 1
         }
         last = .Some((at, out.len() - at))
-        width = if next >= 2047 { 12 } else if next >= 1023 { 11 } else if next >= 511 { 10 } else { 9 }
+        let ahead = next + early
+        width = if ahead >= 2048 { 12 } else if ahead >= 1024 { 11 } else if ahead >= 512 { 10 } else { 9 }
     }
     out
 }
+
+/// Undoes what makes rows easier to pack: each sample as the difference to one beside or above it.
+/// `kind` is 2 for TIFF's way and 10 or more for PNG's.
+priv fn unpredicted(move s: Vec<u8>, kind: u64, n: u64, bits: u64, columns: u64) -> Vec<u8> fails { pdf.Error } {
+    if kind < 2 { return s }
+    if n == 0 || n > 32 || columns == 0 || columns > 1_000_000 || (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) { fail .Unsupported { what: "the settings of a predictor" } }
+    let row = (n * bits * columns + 7) / 8
+    let back = std.num.max<u64>(n * bits / 8, 1)
+    if kind == 2 {
+        for y in 0..(s.len() + row - 1) / row {
+            let (from, to) = (y * row, std.num.min<u64>((y + 1) * row, s.len()))
+            if bits == 8 { for i in from + n..to { s[i] = s[i].wrapping_add(s[i - n]) } }
+            else if bits == 16 {
+                let i = from + 2 * n
+                while i + 1 < to {
+                    let v = (s[i].to_u64() * 256 + s[i + 1].to_u64() + s[i - 2 * n].to_u64() * 256 + s[i - 2 * n + 1].to_u64()) & 0xFFFF
+                    s[i] = (v >> 8).to_u8()
+                    s[i + 1] = (v & 255).to_u8()
+                    i += 2
+                }
+            } else {
+                let most = (1u64 << bits) - 1
+                for k in n..n * columns {
+                    let (at, was) = (from + k * bits / 8, from + (k - n) * bits / 8)
+                    if at >= to { break }
+                    let (up, wide) = (8 - bits - k * bits % 8, 8 - bits - (k - n) * bits % 8)
+                    let v = ((s[at].to_u64() >> up) + (s[was].to_u64() >> wide)) & most
+                    s[at] = ((s[at].to_u64() & (255 - (most << up))) | (v << up)).to_u8()
+                }
+            }
+        }
+        return s
+    }
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let way = s[at]
+        let (from, len) = (out.len(), std.num.min<u64>(row, s.len() - at - 1))
+        for i in 0..len {
+            let left: u64 = if i >= back { out[from + i - back].to_u64() } else { 0 }
+            let above: u64 = if from > 0 { out[from - row + i].to_u64() } else { 0 }
+            let guess = if way == 1 { left } else if way == 2 { above } else if way == 3 { (left + above) / 2 } else if way == 4 {
+                let corner: u64 = if from > 0 && i >= back { out[from - row + i - back].to_u64() } else { 0 }
+                nearest_of(left, above, corner)
+            } else { 0 }
+            out.push(((s[at + 1 + i].to_u64() + guess) & 255).to_u8())
+        }
+        at += row + 1
+    }
+    out
+}
+
+/// Which of the three neighbours lies closest to left + above - corner (Paeth).
+priv fn nearest_of(left: u64, above: u64, corner: u64) -> u64 {
+    let (a, b, c) = (apart(above, corner), apart(left, corner), apart(left + above, 2 * corner))
+    if a <= b && a <= c { left } else if b <= c { above } else { corner }
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }

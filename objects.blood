@@ -143,6 +143,13 @@ priv fn one_line(s: str) -> str {
 
 /// The unpacked bytes of a stream. Fails for picture formats, which hold no text.
 priv fn stream_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let (bytes, whole) = stream_part(data, mut doc, id)?
+    if !whole { fail .BadDecompress { msg: "damaged Flate data" } }
+    bytes
+}
+
+/// The same, but damaged Flate data gives what comes before the damage, and `false`.
+priv fn stream_part(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> (Vec<u8>, bool) fails { pdf.Error } {
     let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { fail unsupported("a stream that is not one") }
     if data_start > data.len() || data_len > data.len() - data_start { fail .UnexpectedEof { at: data_start } }
     let raw = data[data_start..data_start + data_len]
@@ -155,23 +162,43 @@ priv fn stream_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fai
     }
     if filters.len() > 8 { fail .LimitExceeded { what: "stream filters" } }
     if entry(data, mut doc, dict, "DecodeParms")? is .Some(_) {
-        // Only the package undoes predictors, which content streams hardly ever use.
+        // The package is quick, but knows neither the older ways of packing nor damaged data.
         let whole = try pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, MAX_STREAM)
         match move whole {
-            .Ok(v) => return v,
+            .Ok(v) => return (move v, true),
             .Err(_) => {},
         }
     }
+    let parms: Vec<pdf.ObjId> = []
+    if entry(data, mut doc, dict, "DecodeParms")? is .Some(p) {
+        parms = items(data, mut doc, p)?
+        if parms.is_empty() { parms.push(p) }
+    }
     let cur: Vec<u8> = []
-    let first = true
-    for f in filters {
-        cur = unpack(f, if first { raw } else { cur.view_of() })?
+    let (first, whole) = (true, true)
+    for i in 0..filters.len() {
+        let f = filters[i].clone()
+        let short = short_name(f)
+        let s = if first { raw } else { cur.view_of() }
+        if parms.len() == filters.len() && (short == "LZWDecode" || short == "FlateDecode") {
+            let p = parms[i]
+            let late = short == "LZWDecode" && number_entry(data, mut doc, p, "EarlyChange", 1.0)? == 0.0
+            let plain = if late { lzw(s, 0)? } else if short == "LZWDecode" { lzw(s, 1)? } else { let (v, all) = flate_or_part(s); if !all { whole = false }; move v }
+            let kind = number_entry(data, mut doc, p, "Predictor", 1.0)?.to_u64()
+            let (n, bits) = (number_entry(data, mut doc, p, "Colors", 1.0)?.to_u64(), number_entry(data, mut doc, p, "BitsPerComponent", 8.0)?.to_u64())
+            cur = unpredicted(move plain, kind, n, bits, number_entry(data, mut doc, p, "Columns", 1.0)?.to_u64())?
+        } else if short == "FlateDecode" { let (v, all) = flate_or_part(s); if !all { whole = false }; cur = move v } else { cur = unpack(f, s)? }
         first = false
     }
     if first {
         let b = std.bytes.Bytes.with_capacity(raw.len())
         b.push_bytes(raw)
-        return b.into_vec()
+        return (b.into_vec(), true)
     }
-    cur
+    (move cur, whole)
+}
+
+priv fn flate_or_part(s: [u8]) -> (Vec<u8>, bool) {
+    let done = try inflate(s)
+    match move done { .Ok(v) => (move v, true), .Err(_) => (before_damage(s), false) }
 }

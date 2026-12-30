@@ -1,9 +1,12 @@
 /// `blood_pdf` reads PDFs for language models: a map first, then only the pages asked for.
-/// No network and no `unsafe`: it may read a file and print, nothing else.
+/// No network and no `unsafe`: it may read a file, print, and use several cores, nothing else.
 Package {
     name: "blood_pdf"
     version: "0.1.0"
     entry: "blood_pdf.main"
-    caps: [.Env, .Fs, .Stdio]
-    deps: [Dep { name: "pdf", source: .Blood, caps: [] }]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "pdf", source: .Blood, caps: [] },
+        Dep { name: "ocr", source: .Git { url: "https://github.com/ngmisl/blood-ocr", branch: "main", path: "ocr" }, caps: [.Scheduler] },
+    ]
 }

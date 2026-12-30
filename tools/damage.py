@@ -3,7 +3,7 @@
 
     python3 tools/damage.py FOLDER [SECONDS] [SEED]
 
-Every run must end with exit code 0, 1 or 2 within ten seconds.
+Every run must end with exit code 0, 1 or 2 within a minute. Pictures of noise take the longest.
 """
 import concurrent.futures, os, pathlib, random, re, subprocess, sys, tempfile, time
 
@@ -39,7 +39,7 @@ def work(k):
         f = out / f"{k}.pdf"
         f.write_bytes(data)
         cmd = rnd.choice([["map", f], ["read", f, "all"], ["read", f, "all"], ["check", f], ["find", f, "the"]])
-        try: code = subprocess.run([HERE / "blood_pdf", *cmd], capture_output=True, timeout=10).returncode
+        try: code = subprocess.run([HERE / "blood_pdf", *cmd], capture_output=True, timeout=60).returncode
         except subprocess.TimeoutExpired: code = "too long"
         runs += 1
         codes[code] = codes.get(code, 0) + 1

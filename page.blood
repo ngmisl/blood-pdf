@@ -116,6 +116,8 @@ priv struct State {
 priv struct Machine {
     page: Page,
     canvas: Canvas,
+    /// The pictures on the page, in the order in which they are drawn.
+    shots: Vec<Shot>,
     /// The clips in force that are not boxes, the innermost last.
     shapes: Vec<Vec<Span>>,
     dashes: Vec<Vec<f64>>,
@@ -167,6 +169,12 @@ priv fn is_off(data: [u8], mut doc: pdf.Doc, shelf: Shelf, group: pdf.ObjId) -> 
 
 /// Reads one page. A command that makes no sense is skipped, as every PDF viewer does.
 pub fn read_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageInfo) -> Page fails { pdf.Error } {
+    let m = run_page(data, mut doc, mut shelf, info, true)?
+    move m.page
+}
+
+/// With `trust`, the text that a scanner's program put behind the picture counts as the text of the page.
+priv fn run_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageInfo, trust: bool) -> Machine fails { pdf.Error } {
     let id = pdf.get_obj(data, mut doc, info.obj_num)?
     let paper = Area { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
     if info.inh_mediabox is .Some(b) { paper = area_of(data, mut doc, b, paper)? }
@@ -185,7 +193,7 @@ pub fn read_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageI
     let (width, height) = if turn == 90 || turn == 270 { (h, w) } else { (w, h) }
     let m = Machine {
         page: Page { width, height, text: std.bytes.Bytes.new(), glyphs: [], unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false, unsure: 0 },
-        canvas: blank_canvas(width, height), shapes: [], dashes: [], cut: nothing(), order: 0, left: MAX_TOKENS, off: 0,
+        canvas: blank_canvas(width, height), shots: [], shapes: [], dashes: [], cut: nothing(), order: 0, left: MAX_TOKENS, off: 0,
     }
     let st = State {
         ctm: base, clip: Area { x0: 0.0, y0: 0.0, x1: width, y1: height }, shape: 0, fill: gray(0.0), stroke: gray(0.0), fill_parts: 1, stroke_parts: 1,
@@ -195,8 +203,8 @@ pub fn read_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageI
     let stream = page_stream(data, mut doc, id)?
     draw(data, mut doc, mut shelf, stream, info.inh_resources, st, mut m, 0)?
     notes_on_page(data, mut doc, mut shelf, id, st, mut m)?
-    settle(mut m)
-    move m.page
+    settle(mut m, trust)
+    move m
 }
 
 priv fn area_of(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, or: Area) -> Area fails { pdf.Error } {
@@ -681,6 +689,9 @@ priv fn object(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, x: pdf.ObjId, res
     if entry(data, mut doc, dict, "OC")? is .Some(g) { if is_off(data, mut doc, shelf, g)? { return } }
     let holes = entry(data, mut doc, dict, "SMask")? is .Some(_) || entry(data, mut doc, dict, "Mask")? is .Some(_) || entry(data, mut doc, dict, "ImageMask")? is .Some(_)
     picture(mut m, st, holes)
+    if m.off > 0 || st.alpha * st.group <= 0.0 { return }
+    let stencil = entry(data, mut doc, dict, "ImageMask")? is .Some(i) && pdf.arena_get(doc.arena, i) is .Bool(true)
+    m.shots.push(Shot { id: x, place: st.ctm, clip: st.clip, stencil, ink: if st.fill.known { shade_of(st.fill).to_f64() / 255.0 } else { 0.0 }, alpha: std.f64.clamp(st.alpha * st.group, 0.0, 1.0), darkens: st.blends })
 }
 
 /// Steps over a picture that stands in the middle of the commands. Returns whether it is a stencil.
@@ -800,7 +811,7 @@ priv fn look_at(mut m: Machine, st: State, mut g: Glyph, dx: f64, dy: f64) {
 priv fn clamped(i: Ink) -> Ink { as_ink(as_number(i)) }
 
 /// Once all is drawn: which letters lie under something, and is this page a scan?
-priv fn settle(mut m: Machine) {
+priv fn settle(mut m: Machine, trust: bool) {
     m.page.blind = m.canvas.lost
     for i in 0..m.page.glyphs.len() { if !m.page.glyphs[i].blank { m.page.glyphs[i] = settled(m.canvas, m.page.glyphs[i]) } }
     let seen: u64 = 0
@@ -816,6 +827,7 @@ priv fn settle(mut m: Machine) {
     // Scanners put the text they recognised behind the picture. That is what the page shows.
     if behind > 0 && m.page.picture > 0.5 && behind > 4 * seen {
         m.page.scan = true
+        if !trust { return }
         for i in 0..m.page.glyphs.len() {
             if m.page.glyphs[i].hidden is .Invisible | .UnderPicture { m.page.glyphs[i].hidden = .No }
         }

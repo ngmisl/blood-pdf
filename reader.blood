@@ -20,7 +20,13 @@ pub struct Sheet {
     pub unseen: Vec<Unseen>,
     /// Why the page could not be read, or nothing.
     pub trouble: str,
+    /// Whether this program has read what is written in the pictures of the page.
+    pub looked: Look,
+    /// The lines without marks for doubtful words. Empty if there are no such marks.
+    pub plain: Vec<Line>,
 }
+
+pub enum Look { No, Done { words: u64, whole: bool }, Failed { why: str } }
 
 pub struct Unseen { pub why: Hidden, pub text: str }
 
@@ -31,6 +37,8 @@ pub struct Reader {
     pub repaired: bool,
     priv shelf: Shelf,
     priv sheets: Vec<Option<Sheet>>,
+    /// What it takes to read letters in pictures, once it is needed.
+    priv eyes: Option<ocr.Reader>,
 }
 
 pub fn open(move file: Vec<u8>) -> Reader fails { pdf.Error } {
@@ -38,7 +46,7 @@ pub fn open(move file: Vec<u8>) -> Reader fails { pdf.Error } {
     let shelf = new_shelf(data, mut doc)
     let sheets: Vec<Option<Sheet>> = []
     for _ in 0..pages.len() { sheets.push(.None) }
-    Reader { data, doc: move doc, pages, repaired, shelf: move shelf, sheets }
+    Reader { data, doc: move doc, pages, repaired, shelf: move shelf, sheets, eyes: .None }
 }
 
 /// Page `i`, counted from 0. A page that can't be read says so and does not stop the others.
@@ -49,12 +57,62 @@ pub fn sheet(mut r: Reader, i: u64) -> Sheet requires i < r.pages.len() {
         .Ok(p) => {
             let (letters, hidden) = (0u64, 0u64)
             for g in p.glyphs { if !g.blank { if g.hidden is .No { letters += 1 } else { hidden += 1 } } }
-            Sheet { lines: page_lines(p), height: p.height, letters, hidden, unknown: p.unknown, guessed: p.guessed, ghosts: p.ghosts, picture: p.picture, scan: p.scan, blind: p.blind, unsure: p.unsure, unseen: unseen_in(p), trouble: "" }
+            Sheet { lines: page_lines(p), height: p.height, letters, hidden, unknown: p.unknown, guessed: p.guessed, ghosts: p.ghosts, picture: p.picture, scan: p.scan, blind: p.blind, unsure: p.unsure, unseen: unseen_in(p), trouble: "", looked: .No, plain: [] }
         },
-        .Err(e) => Sheet { lines: [], height: 0.0, letters: 0, hidden: 0, unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false, unsure: 0, unseen: [], trouble: pdf.format_pdf_error(e) },
+        .Err(e) => Sheet { lines: [], height: 0.0, letters: 0, hidden: 0, unknown: 0, guessed: 0, ghosts: 0, picture: 0.0, scan: false, blind: false, unsure: 0, unseen: [], trouble: pdf.format_pdf_error(e), looked: .No, plain: [] },
     }
     r.sheets[i] = .Some(s.clone())
     s
+}
+
+/// Whether the page says nothing, or next to nothing, unless its pictures are read.
+pub fn is_picture(s: Sheet) -> bool {
+    s.trouble.is_empty() && s.looked is .No && !s.scan && (s.letters == 0 && s.picture > 0.05 || s.letters < 100 && s.picture > 0.9)
+}
+
+/// Reads what is written in the pictures of page `i`. That takes about a second.
+/// If a scanner's program has put text behind the picture, the picture counts, not that text.
+pub fn look(mut r: Reader, i: u64) needs { std.tasks.Tasks } requires i < r.pages.len() {
+    let s = sheet(mut r, i)
+    if !s.trouble.is_empty() || s.picture <= 0.0 || !(s.looked is .No) { return }
+    if r.eyes is .None {
+        let e = try ocr.Reader.built_in([.English, .Arabic])
+        match move e { .Ok(x) => r.eyes = .Some(x), .Err(ocr.BadModel { why }) => { s.looked = .Failed { why }; r.sheets[i] = .Some(s); return } }
+    }
+    let drawn = try drawn_page(r.data, mut r.doc, mut r.shelf, r.pages[i])
+    match move drawn {
+        .Err(.Unsupported { what }) => s.looked = .Failed { why: what },
+        .Err(e) => s.looked = .Failed { why: pdf.format_pdf_error(e) },
+        .Ok((own, d)) => {
+            let .Some(eyes) = r.eyes else { return }
+            let seen = see(eyes, move d)
+            s.looked = .Done { words: seen.words, whole: seen.whole }
+            if s.letters == 0 || s.scan { s.height = seen.height }
+            if s.scan {
+                s.hidden += s.letters
+                s.letters = 0
+                s.scan = false
+            }
+            s.lines = both(own, seen.lines)
+            s.plain = both(own, seen.plain)
+        },
+    }
+    r.sheets[i] = .Some(s)
+}
+
+/// The lines that the file itself has on the page, and the page as a picture.
+priv fn drawn_page(data: [u8], mut doc: pdf.Doc, mut shelf: Shelf, info: pdf.PageInfo) -> (Vec<Line>, Drawn) fails { pdf.Error } {
+    let m = run_page(data, mut doc, mut shelf, info, false)?
+    let d = draw_page(data, mut doc, m)?
+    (page_lines(m.page), move d)
+}
+
+priv fn both(own: [Line], seen: [Line]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let blocks: u64 = 0
+    for l in own { out.push(l.clone()); blocks = std.num.max(blocks, l.block + 1) }
+    for l in seen { out.push(Line { block: l.block + blocks, ..l.clone() }) }
+    out
 }
 
 /// The text nobody would see, in the order in which the page draws it.
@@ -86,8 +144,12 @@ priv fn unseen_in(p: Page) -> Vec<Unseen> {
 pub struct Prose { pub parts: Vec<Paragraph>, pub left_out: Vec<Line> }
 
 /// `raw` keeps the headers and footers that other pages repeat.
-pub fn prose(mut r: Reader, i: u64, raw: bool) -> Prose requires i < r.pages.len() {
+pub fn prose(mut r: Reader, i: u64, raw: bool) -> Prose requires i < r.pages.len() { prose_of(mut r, i, raw, false) }
+
+/// `plain` leaves out the marks for doubtful words.
+pub fn prose_of(mut r: Reader, i: u64, raw: bool, plain: bool) -> Prose requires i < r.pages.len() {
     let s = sheet(mut r, i)
+    if plain && s.looked is .Done { .. } { s.lines = s.plain.clone() }
     let near: Vec<Vec<Line>> = []
     let some: Vec<Line> = s.lines.clone()
     let from = if i > 2 { i - 2 } else { 0 }

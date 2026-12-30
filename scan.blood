@@ -1,0 +1,370 @@
+/// Pages that are only pictures: draws them again point by point, so that `ocr` can read them.
+/// What lies under a bar or a box stays out, as everywhere in this reader.
+namespace blood_pdf
+
+/// A picture as the page draws it: the unit square of `place` is the picture.
+@derive(Copy)
+priv struct Shot {
+    id: pdf.ObjId,
+    place: Matrix,
+    clip: Area,
+    /// Only its dark or its light points are painted, all in the brightness `ink`.
+    stencil: bool,
+    ink: f64,
+    /// How much it covers, and whether it darkens what is below instead of hiding it.
+    alpha: f64,
+    darkens: bool,
+}
+
+/// What a picture shows, and where it shows anything at all. Nothing for `face` means one brightness.
+priv struct Raster { face: Option<ocr.Gray>, veil: Option<ocr.Gray>, whole: bool }
+
+priv const MOST_SHOTS: u64 = 5000
+/// Enough for the reading of letters: more points only take time.
+priv const MOST_DENSE: f64 = 5.6
+priv const MOST_SCAN: f64 = 20_000_000.0
+
+/// The brightness of the samples of a picture and how to come from one to the other.
+priv struct Shades {
+    parts: u64,
+    /// The numbers say how much ink there is, not how much light.
+    inks: bool,
+    /// For a picture that only numbers its colours: their brightness.
+    list: Vec<u8>,
+}
+
+priv fn shades_of(data: [u8], mut doc: pdf.Doc, space: pdf.ObjId, deep: u64) -> Shades fails { pdf.Error } {
+    let kind = name_of(data, doc, space)
+    let parts = items(data, mut doc, space)?
+    if !parts.is_empty() { kind = name_of(data, doc, parts[0]) }
+    let plain = Shades { parts: 0, inks: false, list: [] }
+    match kind {
+        "DeviceGray" | "CalGray" | "G" => plain.parts = 1,
+        "DeviceRGB" | "CalRGB" | "RGB" => plain.parts = 3,
+        "DeviceCMYK" | "CMYK" => { plain.parts = 4; plain.inks = true },
+        "Separation" => { plain.parts = 1; plain.inks = true },
+        "DeviceN" => { plain.parts = if parts.len() > 1 { items(data, mut doc, parts[1])?.len() } else { 0 }; plain.inks = true },
+        "ICCBased" => {
+            plain.parts = if parts.len() > 1 { number_entry(data, mut doc, parts[1], "N", 0.0)?.to_u64() } else { 0 }
+            plain.inks = plain.parts == 4
+        },
+        "Indexed" | "I" => {
+            if parts.len() < 4 || deep > 2 { fail unsupported("a list of colours") }
+            let base = shades_of(data, mut doc, parts[1], deep + 1)?
+            let table = match pdf.arena_get(doc.arena, parts[3]) {
+                .Stream { .. } => stream_bytes(data, mut doc, parts[3])?,
+                .Str(s) => span_bytes(data, doc, s).into_vec(),
+                _ => [],
+            }
+            plain.parts = 1
+            let i: u64 = 0
+            while (i + 1) * base.parts <= table.len() && i < 256 { plain.list.push(light_of(table.view_of()[i * base.parts..(i + 1) * base.parts], base)); i += 1 }
+        },
+        _ => {},
+    }
+    if plain.parts == 0 || plain.parts > 32 { fail unsupported("the colours of a picture") }
+    move plain
+}
+
+/// The brightness of one point from its parts, in the shares in which the eye sees them.
+priv fn light_of(v: [u8], s: Shades) -> u8 {
+    if !s.list.is_empty() { return 0 }
+    if v.len() == 1 { return if s.inks { 255 - v[0] } else { v[0] } }
+    if v.len() == 3 && !s.inks { return ((300 * v[0].to_u32() + 500 * v[1].to_u32() + 200 * v[2].to_u32() + 500) / 1000).to_u8() }
+    if v.len() == 4 { return ((300 * (255 - v[0].to_u32()) + 500 * (255 - v[1].to_u32()) + 200 * (255 - v[2].to_u32())) * (255 - v[3].to_u32()) / 255_000).to_u8() }
+    let left: u32 = 255
+    for x in v { left = left * (255 - x.to_u32()) / 255 }
+    left.to_u8()
+}
+
+priv fn short_name(f: str) -> str { match f { "DCT" => "DCTDecode", "CCF" => "CCITTFaxDecode", "Fl" => "FlateDecode", "LZW" => "LZWDecode", _ => f.clone() } }
+
+/// The points of a picture as shades of grey, and whether all of them are there.
+priv fn points_of(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, stencil: bool) -> ocr.Opened fails { pdf.Error } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { fail unsupported("a picture that is not one") }
+    if data_start > data.len() || data_len > data.len() - data_start { fail .UnexpectedEof { at: data_start } }
+    let (w, h) = (number_entry(data, mut doc, dict, "Width", 0.0)?, number_entry(data, mut doc, dict, "Height", 0.0)?)
+    if !(w >= 1.0 && h >= 1.0 && w <= 60_000.0 && h <= 60_000.0 && w * h <= 150.0e6) { fail unsupported("the size of a picture") }
+    let (w, h) = (w.to_u64(), h.to_u64())
+    let filters: Vec<str> = []
+    let parms: Vec<Option<pdf.ObjId>> = []
+    if entry(data, mut doc, dict, "Filter")? is .Some(f) {
+        let one = name_of(data, doc, f)
+        if !one.is_empty() { filters.push(short_name(one)) } else { for x in items(data, mut doc, f)? { filters.push(short_name(name_of(data, doc, x))) } }
+    }
+    if entry(data, mut doc, dict, "DecodeParms")? is .Some(p) {
+        let list = items(data, mut doc, p)?
+        if list.is_empty() { parms.push(.Some(p)) } else { for x in list { parms.push(.Some(x)) } }
+    }
+    let turned = false
+    if entry(data, mut doc, dict, "Decode")? is .Some(d) { let v = numbers(data, mut doc, d)?; turned = v.len() > 1 && v[0] > v[1] }
+    let last = if filters.is_empty() { "" } else { filters[filters.len() - 1].clone() }
+    let special = last == "DCTDecode" || last == "CCITTFaxDecode" || last == "JBIG2Decode" || last == "JPXDecode"
+    if last == "JPXDecode" { fail unsupported("a picture packed with JPEG 2000") }
+    let packed: Vec<u8> = []
+    if special {
+        packed = data[data_start..data_start + data_len].to_vec()
+        for i in 0..filters.len() - 1 { packed = unpack(filters[i], packed)? }
+    }
+    if last == "DCTDecode" {
+        let o = ocr.open_picture(packed, 0) catch { ocr.NoPicture { why } => fail unsupported("a JPEG picture, $why") }
+        // Four parts are ink. Programs mark them the wrong way round, and the reader of JPEG knows.
+        let four = entry(data, mut doc, dict, "ColorSpace")? is .Some(c) && (try shades_of(data, mut doc, c, 0)) is .Ok(s) && s.parts == 4
+        if turned && !four { flip(mut o.g) }
+        return move o
+    }
+    let one = Shades { parts: 1, inks: false, list: [] }
+    if !stencil && entry(data, mut doc, dict, "ColorSpace")? is .Some(c) { one = shades_of(data, mut doc, c, 0)? }
+    let parm: Option<pdf.ObjId> = if parms.len() == filters.len() && !parms.is_empty() { parms[parms.len() - 1] } else { .None }
+    if last == "JBIG2Decode" {
+        let shared: Vec<u8> = []
+        if parm is .Some(p) && entry(data, mut doc, p, "JBIG2Globals")? is .Some(x) { shared = stream_bytes(data, mut doc, x)? }
+        let o = ocr.read_jbig2(shared, packed, h) catch { ocr.NoPicture { why } => fail unsupported("a picture, $why") }
+        two_shades(mut o.g, turned, one)
+        return move o
+    }
+    if last == "CCITTFaxDecode" {
+        let f = ocr.Fax { w: 1728, h: h, k: 0 }
+        let black: bool = false
+        if parm is .Some(p) {
+            f.w = number_entry(data, mut doc, p, "Columns", 1728.0)?.to_u64()
+            f.k = number_entry(data, mut doc, p, "K", 0.0)?.to_i64()
+            f.align = is_true(data, mut doc, p, "EncodedByteAlign")?
+            black = is_true(data, mut doc, p, "BlackIs1")?
+        }
+        let .Some(o) = ocr.read_fax(packed, f) else { fail unsupported("a damaged fax picture") }
+        if black { flip(mut o.g) }
+        two_shades(mut o.g, turned, one)
+        return move o
+    }
+    let (raw, unhurt) = stream_part(data, mut doc, id)?
+    if !unhurt && raw.is_empty() { fail .BadDecompress { msg: "damaged Flate data" } }
+    let bits = if stencil { 1u64 } else { number_entry(data, mut doc, dict, "BitsPerComponent", 1.0)?.to_u64() }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { fail unsupported("a picture with $bits bits") }
+    let n = one.parts
+    let row = (w * n * bits + 7) / 8
+    let px: Vec<u8> = Vec.filled(w * h, 255)
+    let v: Vec<u8> = Vec.filled(n, 0)
+    for y in 0..h {
+        let start = y * row
+        if start + row > raw.len() { break }
+        for x in 0..w {
+            for k in 0..n {
+                let i = x * n + k
+                if bits == 8 { v[k] = raw[start + i] } else if bits == 16 { v[k] = raw[start + 2 * i] }
+                else { v[k] = raw[start + i * bits / 8] >> (8 - bits - i * bits % 8).to_u8() & ((1u64 << bits) - 1).to_u8() }
+            }
+            px[y * w + x] = if n == 1 { shade(v[0], bits, turned, one) } else {
+                if bits < 8 { for k in 0..n { v[k] = (v[k].to_u64() * 255 / ((1u64 << bits) - 1)).to_u8() } }
+                if turned { for k in 0..n { v[k] = 255 - v[k] } }
+                light_of(v, one)
+            }
+        }
+    }
+    ocr.Opened { g: ocr.Gray { w, h, px }, whole: unhurt && raw.len() >= row * h }
+}
+
+/// The two samples of a black and white picture in the colours that they stand for.
+priv fn two_shades(mut g: ocr.Gray, turned: bool, s: Shades) {
+    let (dark, light) = (shade(0, 1, turned, s), shade(1, 1, turned, s))
+    for i in 0..g.px.len() { g.px[i] = if g.px[i] > 127 { light } else { dark } }
+}
+
+priv fn is_true(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> bool fails { pdf.Error } {
+    let .Some(id) = entry(data, mut doc, dict, key)? else { return false }
+    pdf.arena_get(doc.arena, id) is .Bool(true)
+}
+
+/// The brightness of one sample in a picture with one part.
+priv fn shade(v: u8, bits: u64, turned: bool, s: Shades) -> u8 {
+    let most: u64 = if bits >= 8 { 255 } else { (1u64 << bits) - 1 }
+    let x = if turned { most - v.to_u64() } else { v.to_u64() }
+    if !s.list.is_empty() { return if x < s.list.len() { s.list[x] } else { 0 } }
+    let light = (x * 255 / most).to_u8()
+    if s.inks { 255 - light } else { light }
+}
+
+priv fn flip(mut g: ocr.Gray) { for i in 0..g.px.len() { g.px[i] = 255 - g.px[i] } }
+
+priv fn raster_of(data: [u8], mut doc: pdf.Doc, s: Shot) -> Raster fails { pdf.Error } {
+    let .Stream { dict, .. } = pdf.arena_get(doc.arena, s.id) else { fail unsupported("a picture that is not one") }
+    let o = points_of(data, mut doc, s.id, s.stencil)?
+    // A stencil lets the ink through where its samples are 0.
+    if s.stencil { flip(mut o.g); return Raster { face: .None, whole: o.whole, veil: .Some(o.g) } }
+    let veil: Option<ocr.Gray> = .None
+    if entry(data, mut doc, dict, "SMask")? is .Some(m) { veil = .Some(points_of(data, mut doc, m, false)?.g) }
+    else if entry(data, mut doc, dict, "Mask")? is .Some(m) {
+        if pdf.arena_get(doc.arena, m) is .Stream { .. } { let v = points_of(data, mut doc, m, true)?.g; flip(mut v); veil = .Some(v) }
+    }
+    Raster { whole: o.whole, face: .Some(o.g), veil: move veil }
+}
+
+/// How many points of the picture lie in one length unit of the page, across and down.
+priv fn density(s: Shot, w: u64, h: u64) -> (f64, f64) {
+    let across = std.f64.sqrt(s.place.a * s.place.a + s.place.b * s.place.b)
+    let down = std.f64.sqrt(s.place.c * s.place.c + s.place.d * s.place.d)
+    (w.to_f64() / std.f64.max(across, 1.0e-6), h.to_f64() / std.f64.max(down, 1.0e-6))
+}
+
+priv fn sizes_of(r: Raster) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if r.face is .Some(g) { out.push((g.w, g.h)) }
+    if r.veil is .Some(g) { out.push((g.w, g.h)) }
+    out
+}
+
+priv struct Drawn { g: ocr.Gray, across: f64, down: f64, whole: bool }
+
+/// The page as a person sees it, without the letters that the file itself holds.
+priv fn draw_page(data: [u8], mut doc: pdf.Doc, m: Machine) -> Drawn fails { pdf.Error } {
+    if m.shots.len() > MOST_SHOTS { fail .LimitExceeded { what: "pictures on one page" } }
+    let list: Vec<(Shot, Raster)> = []
+    let trouble: Option<pdf.Error> = .None
+    let (whole, points, main) = (true, 0u64, 0u64)
+    for s in m.shots {
+        let r = try raster_of(data, mut doc, s)
+        match move r {
+            .Ok(x) => {
+                whole = whole && x.whole
+                if x.face is .Some(g) { points += g.w * g.h }
+                if x.veil is .Some(g) { points += g.w * g.h }
+                list.push((s, move x))
+                if size_on_page(s) > size_on_page(list[main].0) { main = list.len() - 1 }
+            },
+            .Err(e) => { whole = false; if trouble is .None { trouble = .Some(e) } },
+        }
+        if points > 400_000_000 { fail .LimitExceeded { what: "pictures on one page" } }
+    }
+    if list.is_empty() { if trouble is .Some(e) { fail e }; fail unsupported("a picture inside of the page's commands") }
+
+    // As fine as the finest picture of some size, and in step with the largest one.
+    let (sx, sy) = (0.0f64, 0.0f64)
+    for i in 0..list.len() {
+        if 10.0 * size_on_page(list[i].0) < size_on_page(list[main].0) { continue }
+        for (pw, ph) in sizes_of(list[i].1) {
+            let (x, y) = density(list[i].0, pw, ph)
+            if std.f64.abs(list[i].0.place.a) < std.f64.abs(list[i].0.place.b) { let t = x; x = y; y = t }
+            if x > sx + 1.0e-9 { sx = x }
+            if y > sy + 1.0e-9 { sy = y }
+        }
+    }
+    if sx > 1.12 * sy || sy > 1.12 * sx { sx = std.f64.max(sx, sy); sy = sx }
+    let less = std.f64.max(std.f64.ceil(std.f64.max(sx, sy) / MOST_DENSE - 0.01), std.f64.ceil(std.f64.sqrt(m.page.width * m.page.height * sx * sy / MOST_SCAN)))
+    if m.page.width <= 1500.0 && less > 1.0 { sx /= less; sy /= less }
+    else if m.page.width * m.page.height * sx * sy > MOST_SCAN { let f = std.f64.ceil(std.f64.sqrt(m.page.width * m.page.height * sx * sy / MOST_SCAN)); sx /= f; sy /= f }
+    let first = moved(list[main].0.place, Area { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
+    let (left, top) = (first.x0 - std.f64.ceil(first.x0 * sx - 0.01) / sx, first.y0 - std.f64.ceil(first.y0 * sy - 0.01) / sy)
+    let (w, h) = (std.f64.ceil((m.page.width - left) * sx - 0.1).to_u64(), std.f64.ceil((m.page.height - top) * sy - 0.1).to_u64())
+    if w < 8 || h < 8 { fail unsupported("a picture this small") }
+    let g = ocr.Gray { w, h, px: Vec.filled(w * h, 255) }
+    for i in 0..list.len() { lay_on(mut g, list[i].0, list[i].1, left, top, sx, sy) }
+
+    // What was painted over the pictures, or cut away from them, nobody sees.
+    let c = m.canvas
+    for y in 0..h {
+        let row = cell_from(std.f64.floor(((y.to_f64() + 0.5) / sy + top) / c.step), c.down)
+        for x in 0..w {
+            let i = cell_from(std.f64.floor(((x.to_f64() + 0.5) / sx + left) / c.step), c.across)
+            if row >= c.down || i >= c.across || c.rows[row].is_empty() { g.px[y * w + x] = 255; continue }
+            let ink = c.rows[row][i].ink
+            if ink & PICTURE == 0 { let k = as_ink(ink); g.px[y * w + x] = if k.known { shade_of(k) } else { 255 } }
+        }
+    }
+    Drawn { g, across: sx, down: sy, whole }
+}
+
+priv fn shade_of(i: Ink) -> u8 { (255.0 * std.f64.clamp(0.3 * i.r + 0.5 * i.g + 0.2 * i.b, 0.0, 1.0) + 0.5).to_u8() }
+
+priv fn size_on_page(s: Shot) -> f64 { std.f64.abs(s.place.a * s.place.d - s.place.b * s.place.c) }
+
+priv fn lay_on(mut g: ocr.Gray, s: Shot, r: Raster, left: f64, top: f64, sx: f64, sy: f64) {
+    let p = s.place
+    let flat = p.a * p.d - p.b * p.c
+    if std.f64.abs(flat) < 1.0e-9 { return }
+    let box = common(moved(p, Area { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }), s.clip)
+    if is_nothing(box) { return }
+    let (x0, x1) = cell_range((box.x0 - left) * sx, (box.x1 - left) * sx, 1.0, g.w)
+    let (y0, y1) = cell_range((box.y0 - top) * sy, (box.y1 - top) * sy, 1.0, g.h)
+    // One step to the right or down on the page, in the unit square of the picture.
+    let (ux, vx, uy, vy) = (p.d / flat / sx, 0.0 - p.b / flat / sx, 0.0 - p.c / flat / sy, p.a / flat / sy)
+    for y in y0..y1 {
+        let ty = (y.to_f64() + 0.5) / sy + top - p.f
+        for x in x0..x1 {
+            let tx = (x.to_f64() + 0.5) / sx + left - p.e
+            let (u, v) = ((tx * p.d - ty * p.c) / flat, (ty * p.a - tx * p.b) / flat)
+            if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { continue }
+            let at = y * g.w + x
+            let old = g.px[at].to_f64()
+            let much = s.alpha
+            if r.veil is .Some(q) { much *= spot_of(q, u, 1.0 - v, std.f64.abs(ux) + std.f64.abs(uy), std.f64.abs(vx) + std.f64.abs(vy)) / 255.0 }
+            if much <= 0.0 { continue }
+            let new = if r.face is .Some(q) { spot_of(q, u, 1.0 - v, std.f64.abs(ux) + std.f64.abs(uy), std.f64.abs(vx) + std.f64.abs(vy)) } else { 255.0 * s.ink }
+            if s.darkens { new = new * old / 255.0 }
+            g.px[at] = (old + (new - old) * much + 0.5).to_u8()
+        }
+    }
+}
+
+/// The brightness at a place, over as much of the picture as one point of the page covers.
+priv fn spot_of(q: ocr.Gray, u: f64, v: f64, du: f64, dv: f64) -> f64 {
+    let (w, h) = (q.w.to_f64(), q.h.to_f64())
+    let (x, y, dx, dy) = (u * w, v * h, du * w, dv * h)
+    if dx <= 1.05 && dy <= 1.05 {
+        let (cx, cy) = (std.f64.clamp(x - 0.5, 0.0, w - 1.0), std.f64.clamp(y - 0.5, 0.0, h - 1.0))
+        let (i, k) = (cx.to_u64(), cy.to_u64())
+        let (fx, fy) = (cx - i.to_f64(), cy - k.to_f64())
+        if fx > 0.98 { i += 1; fx = 0.0 } else if fx < 0.02 { fx = 0.0 }
+        if fy > 0.98 { k += 1; fy = 0.0 } else if fy < 0.02 { fy = 0.0 }
+        let a = q.px[k * q.w + i].to_f64()
+        if fx == 0.0 && fy == 0.0 { return a }
+        let (i2, k2) = (std.num.min(q.w - 1, i + 1), std.num.min(q.h - 1, k + 1))
+        let upper = a + (q.px[k * q.w + i2].to_f64() - a) * fx
+        let c = q.px[k2 * q.w + i].to_f64()
+        return upper + (c + (q.px[k2 * q.w + i2].to_f64() - c) * fx - upper) * fy
+    }
+    let (i0, k0) = (cell_from(std.f64.floor(x - 0.5 * dx + 0.5), q.w - 1), cell_from(std.f64.floor(y - 0.5 * dy + 0.5), q.h - 1))
+    let (i1, k1) = (std.num.max(i0 + 1, cell_from(std.f64.floor(x + 0.5 * dx + 0.5), q.w)), std.num.max(k0 + 1, cell_from(std.f64.floor(y + 0.5 * dy + 0.5), q.h)))
+    let sum: u64 = 0
+    for k in k0..k1 { for i in i0..i1 { sum += q.px[k * q.w + i].to_u64() } }
+    sum.to_f64() / ((i1 - i0) * (k1 - k0)).to_f64()
+}
+
+/// What the pictures of a page say.
+pub struct Seen {
+    pub lines: Vec<Line>,
+    /// The same without marks, to look for words in it.
+    pub plain: Vec<Line>,
+    pub words: u64,
+    pub doubts: u64,
+    pub whole: bool,
+    pub height: f64,
+}
+
+priv fn see(eyes: ocr.Reader, move d: Drawn) -> Seen needs { std.tasks.Tasks } {
+    let (across, down, whole) = (d.across, d.down, d.whole)
+    let p = ocr.read_page(eyes, d.g)
+    let (words, doubts) = (0u64, 0u64)
+    for x in p.pieces { for w in x.words { words += 1; if w.sure < ocr.DOUBTFUL { doubts += 1 } } }
+    if p.quarters % 2 == 1 { let t = across; across = down; down = t }
+    Seen { lines: on_page(ocr.page_lines(p, true), across, down), plain: on_page(ocr.page_lines(p, false), across, down), words, doubts, whole, height: p.h / down }
+}
+
+/// The size of a font is a little more than what its letters take up.
+priv const EM: f64 = 1.1
+
+/// Lines of a picture as lines of the page. Their sizes are measured and differ a little: what is nearly
+/// as large as the ordinary text is ordinary text.
+priv fn on_page(list: [ocr.Line], across: f64, down: f64) -> Vec<Line> {
+    let order: Vec<u64> = []
+    let all: u64 = 0
+    for i in 0..list.len() { order.push(i); all += list[i].text.len() }
+    order.sort_by { (a: u64, b: u64) -> Ordering => by_number(list[a].size, list[b].size) }
+    let (usual, sum) = (0.0f64, 0u64)
+    for i in order { sum += list[i].text.len(); if 2 * sum >= all { usual = list[i].size; break } }
+    let out: Vec<Line> = []
+    for l in list {
+        let size = if l.size > 0.8 * usual && l.size < 1.25 * usual { usual } else { l.size }
+        out.push(Line { text: l.text.clone(), x0: l.x0 / across, x1: l.x1 / across, y: l.y / down, size: EM * size / down, bold: false, cells: l.cells, block: l.block, angle: 0 })
+    }
+    out
+}

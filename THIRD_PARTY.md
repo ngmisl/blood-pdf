@@ -3,6 +3,11 @@
 `tables.blood` is made by `tools/make_tables.py` from the sources below. They keep their own terms;
 the licence of this project does not change them.
 
+The program also contains [blood-ocr](https://github.com/ngmisl/blood-ocr), and with it trained models and
+methods from Tesseract and Leptonica. Their terms are in
+[its own THIRD_PARTY.md](https://github.com/ngmisl/blood-ocr/blob/main/THIRD_PARTY.md). If you pass on a built
+`blood_pdf`, pass on both files.
+
 ## Names of letters: Adobe Glyph List
 
 As it stands in fontTools (`fontTools.agl`), changed: only names with one or more letters behind them,

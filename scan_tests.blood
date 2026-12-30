@@ -1,0 +1,136 @@
+/// Pages that are pictures: small invented scans, packed the way copiers and scanners do it.
+namespace blood_pdf
+
+/// "Invoice 2047 for two pumps" and "Pay AED 18,640.50 by 14 March", 620 by 108 points in Group 4.
+priv const FAX: str = "ffff3bcced4dcd7e4108d08e91b045e21309af0445fe8bb735bce92fe9b49d6b5e7330662338e11fcf99a157568111f50819b23f97820c8f1e8f6708e99733f9f8de5ccd99ccb99a17c26f413c20c263abd7584f5f5509e83fd34f41841f8957b545dbd1ae8bb7fa5a418245db884184fe8bb712aff12ac4a8c4abcd7f4dfd37edd375ebaf4dc2fea9ba6fea9e9b49ffbd25f5d6bf5d697f7088fe97ffd7f8ffb5df51574bb4b5f7fd2d77dffef76fd7fff184ba5ebfadfffafebeb91b723f7affd2fad7fffebfffff0c3ff6bff32b0bd2fffef6ffffffc1bffd7fe97c41d7fee96bf7fff7837fdf75dcfee93afeebffd3aebffebff8efed6cf695d10f5effffbfed7ff31ffdab4bb4ad69b5fed2f8d8ed2b4b5fed2bffec56c6c688260afd8ae0dad8a8447158943ff8447158aff86b0c20c2d85f86b6ba0d6c26bff6106144444444444444444447111111c47ffffff11ffffcb72332a7350721713860d8525d9391186438d08e814ccb252ce91d1943f69f0d42613509e13d57fcdef9aa3730a8d8d170f9adcda1ade17bfe1b4088ff8373bf6e136a93e93f3bd75fe7866e33aafdbaeb514088fd5d55e5cce467568111fb8223e7867b2f1e3cc1fd37adff1feab57d5f41bd0f5c111ff4f5083c27f46c76ab7edf7e97ffc4abdae97e968d8e21235e255ffbfd7feda59735ff2397d37fafdfef0b6e9bf8ef4af20f9f6295075fc43ff7aebdd71faffa5dad5fff12ada5f72efdef6ba5fd7ea3f8a3311fde6abe11b1d3afd0b7d56febf7e784aebd05ba42ffe9ba7afdffeebaf75c2ffe6a8ddd7fad5df4bffff5d2fbae6efff4b7a46a7d7ff883ffef7ae20f75d2fffeb7d5fffdfba93dbaeb7ffd7aee7fffec6afe12f5d4a3bad6ebd8f3afc7ff6bff4ebbf4b6d4e6da5b6a7b61a4dada55fbfa7da5fd8943beb905e051d43b15b1ec56c5315088e2e750ff5b12877b1ff6136eafc2c30b616c2da616c27fdf61378617c4468444445c44444446844444444446bae96ab4b048412d5447fffff0010010"
+/// The same two lines in JBIG2: the letters, and where they stand.
+priv const LETTERS: str = "00000000000100000001c0000003fffdff02fefefe00000023000000237cfe2ca08779b4e2b945dab242bd7ff50062e8b639dcfb75c888d0cd41e5e21852918324445dfc22299254c8af5e474dd5fef2146bbf668850cdb01b2deb917363e37af7fd3961d492eb9606bf8bfd2ce49be79815e0804c3006bd2fce522c2b12ff7e57f59f6e9fcbb511a14e11565281479c40b1cb24e217586fba52f228b2d215443331cd308769836d4725f7076b5bb2fe5287065bc3ff725a57e421ce6ec1dd80de68b0d38814e708a81b1d0a53f1b75ee83e2f5e09f20ad9023f95b92bd7f7a3f0ff23684f5dce8fc16d9287b59b62c0509f4f496767abb49f1411abda8e2bd25e9384e617bab3776d4500207bde840d959ce3375ea85d65eedbc0c99d650b5639014b79ae9fc92f4211d24be26aed8c6628667459ef18c55469381f2655a2ab73dd834060e9859e685655097ad124bfa76f29377ea26e95d639197727c3ed846d1becc11431a82d2b023dba2157c05949a8431e99a065cd8d2a19c3d2c5d4b812a8d2419a12d3cb0894c0fb598bcae56e2d39dc052ed793752390717a77bee5ab06cfe25ed5cc388137c02cd1576573027ed90eca855259a8f306d7873ac5623b92ef5ec6bc764861ffac"
+priv const PLACES: str = "00000001300001000000130000026c0000006c000000000000000000000000000002062200010000006a0000026c0000006c00000000000000000000000000002f9e914d3a0781abddca6cb149f706472c86736705c6dca7c7c2e6ded0568ddb56ea85c393939e290c2e958b724a052bde417dd4017a7b86c002d4a07c56265eebf9e1d72adee587996abd790326d992645affac"
+
+priv const BLACK_WHITE: str = "/Type /XObject /Subtype /Image /Width 620 /Height 108 /ColorSpace /DeviceGray /BitsPerComponent 1"
+priv const WIDE: str = "q 558 0 0 97 20 600 cm /Im1 Do Q\n"
+priv const BOTH_LINES: str = "Invoice 2047 for two pumps\nPay AED 18,640.50 by 14 March\n"
+
+priv fn fax() -> str { stream("$BLACK_WHITE /Filter [/ASCIIHexDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns 620 >>]", "$FAX>") }
+
+/// One page with these drawings, and `picture` as /Im1. What comes first in `more` is /Im2.
+priv fn scan_of(drawing: str, picture: str, more: [str]) -> Reader fails { pdf.Error } {
+    let list: Vec<str> = [picture.clone()]
+    for m in more { list.push(m.clone()) }
+    open(pages_of([drawing.clone()], list, "", ">> /XObject << /Im1 7 0 R /Im2 8 0 R >>"))?
+}
+
+/// The text of page 1 after its pictures were read, without the lines in square brackets.
+priv fn seen_text(mut r: Reader) -> str needs { std.tasks.Tasks } {
+    look(mut r, 0)
+    let (t, _) = read_text(mut r, "a.pdf", [1], false)
+    let out = ""
+    for l in t.split("\n") { if !l.is_empty() && !l.starts_with("[") && !l.starts_with(RULE) && !l.starts_with("a.pdf") { out.push(l); out.push("\n") } }
+    out.replace("# ", "")
+}
+
+test "a scan in Group 4 is read, and says that it was recognised" {
+    provide { std.tasks.PoolTasks } {
+        let r = scan_of(WIDE, fax(), [])?
+        assert map_text(mut r, "a.pdf", false).contains("page 1: only a picture, not counted here.")
+        assert is_picture(sheet(mut r, 0))
+        assert seen_text(mut r) == BOTH_LINES
+        let (t, exit) = read_text(mut r, "a.pdf", [1], false)
+        assert exit == 0 && t.contains("[text from a picture, recognised by this program:")
+        let (hit, found) = find_text(mut r, "a.pdf", "aed 18,640.50", false)
+        assert found == 0 && hit.contains("once, on page 1.")
+    }
+}
+
+test "a scan in JBIG2 with its letters in an object of their own" {
+    provide { std.tasks.PoolTasks } {
+        let picture = stream("$BLACK_WHITE /Filter [/ASCIIHexDecode /JBIG2Decode] /DecodeParms [null << /JBIG2Globals 8 0 R >>]", "$PLACES>")
+        let r = scan_of(WIDE, picture, [stream("/Filter /ASCIIHexDecode", "$LETTERS>")])?
+        assert seen_text(mut r) == BOTH_LINES
+    }
+}
+
+test "a scan that lies on its side, and one in two pieces" {
+    provide { std.tasks.PoolTasks } {
+        // Turned by a quarter, as scanners store pages that went in sideways.
+        let side = scan_of("q 0 558 -97 0 300 100 cm /Im1 Do Q", fax(), [])?
+        assert seen_text(mut side) == BOTH_LINES
+        // Each half of the picture through its own clip.
+        let halves = scan_of("q 20 648 558 49 re W n $WIDE Q q 20 600 558 48 re W n $WIDE Q", fax(), [])?
+        assert seen_text(mut halves) == BOTH_LINES
+    }
+}
+
+test "what a black bar covers in a scan stays covered" {
+    provide { std.tasks.PoolTasks } {
+        let r = scan_of("$WIDE 0 g 20 600 558 48 re f", fax(), [])?
+        let t = seen_text(mut r)
+        assert t.contains("Invoice 2047 for two pumps")
+        assert !t.contains("AED") && !t.contains("18,640")
+    }
+}
+
+test "the hidden text of a scanner stays, until the pictures are asked for" {
+    provide { std.tasks.PoolTasks } {
+        // White paper in Group 4: one bit for each row. What a scanner made of the page lies behind.
+        let paper = stream("/Type /XObject /Subtype /Image /Width 620 /Height 827 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/ASCIIHexDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns 620 >>]", "${std.text.repeat("FF", 104)}>")
+        let r = scan_of("BT 3 Tr /F1 20 Tf 30 665 Td (lnvoice 2O47 for two purnps) Tj 0 -40 Td (Pay AED 1B,640.50 by 14 Mareh) Tj ET q 600 0 0 800 0 0 cm /Im2 Do Q $WIDE", fax(), [paper])?
+        assert !is_picture(sheet(mut r, 0))
+        assert all_text(mut r, 0).contains("lnvoice 2O47")
+        let t = seen_text(mut r)
+        assert t == BOTH_LINES
+    }
+}
+
+test "a picture that cannot be read says why" {
+    provide { std.tasks.PoolTasks } {
+        let r = scan_of(WIDE, stream("$BLACK_WHITE /Filter /JPXDecode", "xx"), [])?
+        look(mut r, 0)
+        let (t, exit) = read_text(mut r, "a.pdf", [1], false)
+        assert exit == 0
+        assert t.contains("[only a picture, and it cannot be read here: ") && t.contains("JPEG 2000") && t.contains("Look at the page itself]")
+        let none = scan_of(WIDE, stream("$BLACK_WHITE", "too short"), [])?
+        look(mut none, 0)
+        let (white, _) = read_text(mut none, "a.pdf", [1], false)
+        assert white.contains("[only a picture, and no text was found in it. A part of the picture could not be read]")
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> { ascii_hex(std.bytes.of_str(s)) }
+
+test "rows packed as differences come back" {
+    // Two rows of four grey points, then one of two colour points.
+    assert unpredicted([1, 1, 1, 1, 9, 255, 0, 2], 2, 1, 8, 4)? == [1, 2, 3, 4, 9, 8, 8, 10]
+    assert unpredicted([10, 20, 30, 1, 2, 3], 2, 3, 8, 2)? == [10, 20, 30, 11, 22, 33]
+    // Four bits a point, and sixteen.
+    assert unpredicted([0x11, 0x1F], 2, 1, 4, 4)? == [0x12, 0x32]
+    assert unpredicted([0, 255, 0, 2], 2, 1, 16, 2)? == [0, 255, 1, 1]
+    // PNG's five ways, one for each row.
+    assert unpredicted([0, 5, 6, 7, 1, 5, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 4, 1, 1, 1], 12, 1, 8, 3)? == [5, 6, 7, 5, 6, 7, 6, 7, 8, 4, 6, 8, 5, 7, 9]
+    assert unpredicted([1, 2, 3], 1, 1, 8, 3)? == [1, 2, 3]
+    assert (try unpredicted([1], 12, 0, 8, 3)) is .Err(_)
+}
+
+test "LZW that widens its codes early, and late" {
+    let want: Vec<u8> = []
+    for i in 0..600u64 { want.push((i * i % 251).to_u8()) }
+    assert lzw(from_hex("80000020404840322418900a2643ca4152c4708144c49372557ce90d928f6ae7187cb09368050aa986e8a4e4bd079795e072e2cc226c648b51cf12db08609b069f1da656d1599e4f66141a2596f1a9e6830aa9074cd3380d383c6c9f446c6380718a7513b5918447cad4e633782d0f4420634d42712185dd0c04d1d8a8340b3d5b6c356a650e7734974a64b229047e3f2091496532e9a4ee874cab586db7a85868543b26980e80b90ce2a169830847a5a3c066735abe4888c6b09ceac50e1c18c233eb64789c0199d9a3a5205506f335378b2d1283309ecf2b368caed3e03536306116de28e16b24d811599700eaf2f03d7a7214b7530550a34126580fb8d5c7b2506dd2be4a9b8922602b8588a9481e4c851200c44819080240801814120c842148621c882248a22c8c2348e23c902449224c942549625c982649a26c9c2749e27ca0284a228ca4294a629ca82a4aa2acac2b4ae2bcb02c4b22ccb42d4b62dcb82e4ba2ecbc2f4be2fcc0304c230cc4314c631cc8324ca32ccc334ce33cd0344d234cd4354d635cd8364da36cdc374de37ce0384e238ce4394e639ce83a4ea3acec3b4ee3bcf03c4f23ccf43d4f63dcf83e4fa3ecfc3f4fe20682a0e84a1686a1e88a268aa2e8ca368ea3e90a4692a4e94a5696a5e98a669aa6e9ca769ea7ea0a86a2a8ea4a96a6a9ea8aa6aaaaeacab6aeabeb08f48080"), 1)? == want
+    assert lzw(from_hex("80000020404840322418900a2643ca4152c4708144c49372557ce90d928f6ae7187cb09368050aa986e8a4e4bd079795e072e2cc226c648b51cf12db08609b069f1da656d1599e4f66141a2596f1a9e6830aa9074cd3380d383c6c9f446c6380718a7513b5918447cad4e633782d0f4420634d42712185dd0c04d1d8a8340b3d5b6c356a650e7734974a64b229047e3f2091496532e9a4ee874cab586db7a85868543b26980e80b90ce2a169830847a5a3c066735abe4888c6b09ceac50e1c18c233eb64789c0199d9a3a5205506f335378b2d1283309ecf2b368caed3e03536306116de28e16b24d811599700eaf2f03d7a7214b7530550a34126580fb8d5c7b2506dd2be4a9b8922602b8588a9481e4c851200c44819080240801814120d084290c4391044914459184691c4792048924499284a92c4b9304c9344d9384e93c4f94050944519485294c5395054954559585695c5796058964599685a96c5b9705c9745d9785e97c5f98060984619886298c6399064994659986699c679a0689a4699a86a9ac6b9b06c9b46d9b86e9bc6f9c0709c4719c8729cc739d0749d4759d8769dc779e0789e4799e87a9ec7b9f07c9f47d9f87e9fc40d0541d0942d0d43d1144d1545d1946d1d47d2148d2549d294ad2d4bd314cd354dd394ed3d4fd4150d4551d4952d4d53d5154d5555d5956d5d57d611e901"), 0)? == want
+}
+
+test "damaged Flate data" {
+    let whole = from_hex("789c6360e7139551d632b4b077f30d894eca2c28af6bed993c6be18af5dbf61e39cd2b22ada469606ee7ea131c9598915f56dbd23d69e682e5ebb6ee397ceae20d29450d7d335b17efa0c884f4bcd29ae6ae8933e62f5bbb65f7a19317aedf7baaae676ae3ec1518119f965b52ddd43961fabca56b36ef3a78e2fcb5bb4f5e7f32b176f20c088f4bcd29ae6aece89f3677c9ea4d3b0f1c3f77f5cee3571f7fb0387af887c5a664175536b4f74d9db378d5c61dfb8f9dbd72fbd1cb0fdf99b904fd426392b30a2beadb7aa7cc5eb472c3f67d47cf5cbef5f0c5fb6f4c9c02e272189eb874f3c1f3775f1939f8c56455b4313c71ffd9db2f0cb040c0f0c49bcfbfd8e08180e1899fac3cc2f040c0f004b790a4023c10303c2121afa60b0f040c4fa8ea185bc10301c31346960eeef040c0f0044a4c6278022526313c811293189e4089490c4fa0c4248627506212c31328318933398203016772040702cee4080e049cc9111c0838932338107026477020e04c8ee040c0991cc1818033398203016772040702cee4080e049cc9111c0838932338107026477020e04c8ee040c0991cc18180333982030167720407020057aa46ba")
+    let want = inflate(whole)?
+    assert want.len() == 1200 && want[1199] == ((29u64 * 7 + 39 * 13) % 251).to_u8()
+    // Without its checksum the data is still all there.
+    assert inflate(whole[..whole.len() - 4])? == want
+    // Cut off, or with an error in the middle: only a picture takes the first part.
+    assert (try inflate(whole[..200])) is .Err(_)
+    let part = before_damage(whole[..200])
+    assert part.len() > 180 && part.view_of() == want[..part.len()]
+    for at in 50..150 { whole[at] = 255 }
+    assert (try inflate(whole)) is .Err(_)
+    let first = before_damage(whole)
+    assert first.len() < 1200
+    assert before_damage([1, 2, 3, 4]).is_empty()
+}

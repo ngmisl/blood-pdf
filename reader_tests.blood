@@ -566,11 +566,14 @@ test "a file without its table is read all the same" {
 }
 
 test "a page that is only a picture is named as such" {
-    let r = open(pages_of(["q 600 0 0 800 0 0 cm /Im1 Do Q", at(50, 700, "text")], [stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "x")], "", ">> /XObject << /Im1 9 0 R >>"))?
-    assert map_text(mut r, "a.pdf", false).contains("page 1: only a picture, no text in the file")
-    let (t, exit) = read_text(mut r, "a.pdf", [1], false)
-    assert exit == 0
-    assert t.ends_with("=== page 1 ===\n[only a picture, no text in the file]\n")
+    provide { std.tasks.PoolTasks } {
+        let r = open(pages_of(["q 600 0 0 800 0 0 cm /Im1 Do Q", at(50, 700, "text")], [stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "x")], "", ">> /XObject << /Im1 9 0 R >>"))?
+        assert map_text(mut r, "a.pdf", false).contains("page 1: only a picture, not counted here.")
+        look(mut r, 0)
+        let (t, exit) = read_text(mut r, "a.pdf", [1], false)
+        assert exit == 0
+        assert t.ends_with("=== page 1 ===\n[only a picture, and it cannot be read here: a picture this small. Look at the page itself]\n")
+    }
 }
 
 test "words are found across lines, in any case, and with their page" {
