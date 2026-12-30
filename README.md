@@ -71,6 +71,33 @@ the first 20 of them and says it. Doubtful words end in `[?]`. How often it is r
 - It reads the packings that scanners use: JPEG, fax (Group 3 and 4), JBIG2 and the lossless ones.
   JPEG 2000 it cannot read yet, and says so.
 
+## In omp
+
+[omp](https://github.com/can1357/oh-my-pi) reads PDFs by itself, and in our test on 29 December 2026 it passed
+hidden text on to the model like any other. With this plugin, every `read` of a PDF on your computer goes
+through `blood_pdf`:
+
+    omp plugin install github:ngmisl/blood-pdf
+
+The program itself comes from the [releases](https://github.com/ngmisl/blood-pdf/releases), for Linux
+(x86_64, arm64; glibc from 2024 or newer) and macOS (arm64). Here for Linux on x86_64:
+
+    cd "$(mktemp -d)"
+    curl -fLO https://github.com/ngmisl/blood-pdf/releases/latest/download/blood_pdf-linux-x86_64.tar.gz
+    curl -fLO https://github.com/ngmisl/blood-pdf/releases/latest/download/SHA256SUMS.txt
+    sha256sum --ignore-missing -c SHA256SUMS.txt
+    mkdir -p ~/.local/bin && tar -xzf blood_pdf-linux-x86_64.tar.gz -C ~/.local/bin blood_pdf
+
+Start omp again after that. What changes:
+
+- A short file comes as text, a long one as its map, with the command for the pages.
+- `file.pdf:raw` still gives omp's own text, `file.pdf:page2.png` a picture of the page.
+- If `blood_pdf` is missing, refuses a file or takes longer than a minute for something other than a scan,
+  omp's own text stays, with a warning on top. PDFs at a web address, in an archive or in a list with other
+  files get the warning too.
+- Not covered: other programs in a shell, such as `pdftotext`.
+- `BLOOD_PDF_READ=0` turns it off.
+
 ## What it does with a page
 
 - Puts words, lines, columns and tables in the order in which a person reads them. Table cells are

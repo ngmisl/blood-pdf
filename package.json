@@ -1,0 +1,9 @@
+{
+  "name": "blood-pdf",
+  "version": "0.1.0",
+  "description": "Makes omp (Oh My Pi) read PDFs with blood_pdf: without hidden text, with scans, in English and Arabic",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": "github:ngmisl/blood-pdf",
+  "keywords": ["omp-plugin", "pdf", "ocr", "prompt-injection"],
+  "omp": { "extensions": ["./omp/blood-pdf.ts"] }
+}

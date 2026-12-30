@@ -24,5 +24,8 @@ jobs:
       # Takes the pdf package of the same release.
       - run: blood pkg update && blood check && blood test
       - run: blood build --opt 3
+      # The plugin for omp.
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test ./omp/test/blood-pdf.test.ts
       # Hidden text, against what Poppler draws.
       - run: /usr/bin/python3 tools/hidden.py --pages 2000
