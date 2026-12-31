@@ -2,7 +2,7 @@
 /// No network and no `unsafe`: it may read a file, print, and use several cores, nothing else.
 Package {
     name: "blood_pdf"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blood_pdf.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
